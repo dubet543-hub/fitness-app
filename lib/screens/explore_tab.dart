@@ -4,8 +4,10 @@ import '../core/theme.dart';
 import '../posture_screen.dart';
 import '../running_analysis_screen.dart';
 import '../bowling_analysis_screen.dart';
+import '../models/motion_lab_models.dart';
 import '../services/entitlements.dart';
 import '../services/local_log_store.dart';
+import '../services/motion_lab_eligibility_controller.dart';
 import '../widgets/common_widgets.dart';
 import '../widgets/feature_gate.dart';
 
@@ -27,6 +29,10 @@ class _ExploreTabState extends State<ExploreTab> {
   DateTime? _bowlingNext;
   bool _loading = true;
   bool _bioLabOpen = false;
+  // Which tool (if any) currently has an eligibility check in flight —
+  // guards against a second tap firing a duplicate check, and drives the
+  // tile's own loading spinner (see _MotionToolRow).
+  String? _checkingFeature;
 
   @override
   void initState() {
@@ -56,65 +62,43 @@ class _ExploreTabState extends State<ExploreTab> {
   /// Runs the tool if it's unlocked; otherwise shows how long until it opens
   /// again, and re-checks the lock state on return (a fresh check just taken
   /// re-locks the card without needing to leave and re-enter this tab).
+  ///
+  /// Step 19C.10: also consults the backend's GET /eligibility when the
+  /// rollout flag is on (see ApiService.motionLabServerEligibilityEnabled)
+  /// — a server denial is never overridden by this screen's own local
+  /// "unlocked" read, and an unreachable server (when the flag says it's
+  /// required) fails this specific attempt closed rather than falling
+  /// back to the local answer. See MotionLabEligibilityController.
   Future<void> _openTool(DateTime? nextAvailable, Widget Function() builder,
       String featureKey) async {
-    if (_isLocked(nextAvailable)) {
-      _showLockedSheet(nextAvailable!);
+    if (_checkingFeature != null) return; // a check is already in flight — ignore the repeat tap
+    final tool = MotionLabToolApi.fromApiValue(featureKey);
+    if (tool == null) return; // not a Motion Lab feature key — nothing to check
+
+    setState(() => _checkingFeature = featureKey);
+    final result = await MotionLabEligibilityController.check(
+      tool: tool,
+      isLocalLocked: () async => _isLocked(nextAvailable),
+      localNextAvailable: () async => nextAvailable,
+    );
+    if (!mounted) return;
+    setState(() => _checkingFeature = null);
+
+    if (!result.allowed) {
+      final cooldownNext = result.nextAvailableAt ?? nextAvailable;
+      if ((result.decision == MotionLabGateDecision.localCooldown ||
+              result.reasonCode == MotionLabReasonCode.cooldownActive) &&
+          cooldownNext != null) {
+        showMotionLabCooldownSheet(context, cooldownNext);
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(MotionLabEligibilityController.messageFor(result))),
+        );
+      }
       return;
     }
     await FeatureGate.push(context, featureKey, builder);
     await _loadLockState();
-  }
-
-  void _showLockedSheet(DateTime nextAvailable) {
-    final daysLeft = nextAvailable.difference(DateTime.now()).inDays + 1;
-    showModalBottomSheet<void>(
-      context: context,
-      builder: (ctx) => SafeArea(
-        top: false,
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(kGutter, 10, kGutter, 16),
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 4,
-                  decoration: BoxDecoration(color: kBorderBright, borderRadius: BorderRadius.circular(2)),
-                ),
-              ),
-              const SizedBox(height: 20),
-              const Icon(Icons.lock_clock_outlined, color: kTextSecondary, size: 28),
-              const SizedBox(height: 12),
-              Semantics(
-                header: true,
-                child: const Text(
-                  'Tool locked',
-                  style: TextStyle(color: kTextPrimary, fontSize: 20, fontWeight: FontWeight.w700, letterSpacing: -0.3),
-                ),
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'This check runs once every 14 days, so results reflect a real change '
-                'rather than day-to-day noise. It opens again in $daysLeft '
-                '${daysLeft == 1 ? 'day' : 'days'}.',
-                style: const TextStyle(color: kTextSecondary, fontSize: 15, height: 1.45),
-              ),
-              const SizedBox(height: 24),
-              SizedBox(
-                width: double.infinity,
-                child: ElevatedButton(
-                  onPressed: () => Navigator.of(ctx).pop(),
-                  child: const Text('Got it'),
-                ),
-              ),
-            ],
-          ),
-        ),
-      ),
-    );
   }
 
   @override
@@ -158,6 +142,7 @@ class _ExploreTabState extends State<ExploreTab> {
                     subtitle: 'Body alignment and postural symmetry check',
                     nextAvailable: _postureNext,
                     locked: _isLocked(_postureNext),
+                    checking: _checkingFeature == FeatureKeys.posture,
                     onTap: () => _openTool(_postureNext, () => PostureGuideScreen(), FeatureKeys.posture),
                   ),
                   _MotionToolRow(
@@ -166,6 +151,7 @@ class _ExploreTabState extends State<ExploreTab> {
                     subtitle: 'Gait, cadence and running form analysis',
                     nextAvailable: _runningNext,
                     locked: _isLocked(_runningNext),
+                    checking: _checkingFeature == FeatureKeys.running,
                     onTap: () => _openTool(_runningNext, () => const RunningAnalysisScreen(), FeatureKeys.running),
                   ),
                   _MotionToolRow(
@@ -174,6 +160,7 @@ class _ExploreTabState extends State<ExploreTab> {
                     subtitle: 'Fast and spin action biomechanics',
                     nextAvailable: _bowlingNext,
                     locked: _isLocked(_bowlingNext),
+                    checking: _checkingFeature == FeatureKeys.bowling,
                     onTap: () => _openTool(_bowlingNext, () => const BowlingAnalysisScreen(), FeatureKeys.bowling),
                   ),
                 ],
@@ -268,6 +255,11 @@ class _MotionToolRow extends StatelessWidget {
   final VoidCallback onTap;
   final DateTime?    nextAvailable;
   final bool         locked;
+  /// True while an eligibility check (local and, when enabled, server) is
+  /// in flight for this specific tile — disables the tap and swaps the
+  /// trailing chevron/lock for a small spinner, so a slow server check
+  /// (Step 19C.10) can never be tapped twice while it's still resolving.
+  final bool         checking;
 
   const _MotionToolRow({
     required this.icon,
@@ -276,6 +268,7 @@ class _MotionToolRow extends StatelessWidget {
     required this.onTap,
     this.nextAvailable,
     this.locked = false,
+    this.checking = false,
   });
 
   String get _statusLabel {
@@ -292,7 +285,7 @@ class _MotionToolRow extends StatelessWidget {
       label: '$title. $subtitle. $status.',
       excludeSemantics: true,
       child: InkWell(
-        onTap: () { hapticSelect(); onTap(); },
+        onTap: checking ? null : () { hapticSelect(); onTap(); },
         child: Padding(
           padding: const EdgeInsets.fromLTRB(16, 14, 12, 14),
           child: Row(
@@ -344,11 +337,16 @@ class _MotionToolRow extends StatelessWidget {
               const SizedBox(width: 8),
               Padding(
                 padding: const EdgeInsets.only(top: 1),
-                child: Icon(
-                  locked ? Icons.lock_outline_rounded : Icons.chevron_right_rounded,
-                  size: locked ? 18 : 20,
-                  color: kTextMuted,
-                ),
+                child: checking
+                    ? const SizedBox(
+                        width: 16, height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2, color: kTextMuted),
+                      )
+                    : Icon(
+                        locked ? Icons.lock_outline_rounded : Icons.chevron_right_rounded,
+                        size: locked ? 18 : 20,
+                        color: kTextMuted,
+                      ),
               ),
             ],
           ),

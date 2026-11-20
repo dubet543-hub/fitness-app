@@ -1,0 +1,80 @@
+# Step 20A, Phase 3 — Render Blueprint for an ISOLATED staging service.
+#
+# Deliberately a SEPARATE file from ../render.yaml, which defines the real
+# production service and is never touched by this file. This is not
+# applied automatically — an authorized operator creates a new Render
+# Blueprint from this file (Render dashboard → New → Blueprint → point at
+# this path) only once Step 20A is explicitly approved for deployment. No
+# cloud resource has been created by writing this file.
+#
+# Every env var below is either a non-secret, intentionally-staging value
+# (set via `value:`) or marked `sync: false` (an authorized operator sets
+# the real value directly in the Render dashboard after the Blueprint is
+# created — never written here, never committed).
+
+services:
+  - type: web
+    # Distinct service name — this is what makes it a second, independent
+    # Render service rather than a change to the existing "solidcore" one.
+    name: solidcore-staging
+    runtime: node
+    rootDir: backend
+    plan: free
+    buildCommand: npm install
+    startCommand: node server.js
+    healthCheckPath: /api/auth/me
+    envVars:
+      # A SEPARATE Atlas database and database user from production's —
+      # see STAGING.md §1/§2 and its Verification checklist. Never the same
+      # connection string as the production service's MONGODB_URI.
+      - key: MONGODB_URI
+        sync: false
+      # A fresh, independently generated secret — never production's. A
+      # staging-issued token must never verify against production, or
+      # vice versa (this is also what makes a stray token left over from
+      # switching a device between environments harmless — see
+      # api_service.dart's baseUrl / main.dart's debug startup log, Phase 4).
+      - key: JWT_SECRET
+        sync: false
+      - key: JWT_EXPIRES_IN
+        value: 7d
+      # A test-only administrator, distinct credentials from production's
+      # real admin account. See STAGING.md §3.
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      # The staging service's own URL once created.
+      - key: CORS_ORIGINS
+        sync: false
+      # Motion Lab (Step 20A, Phase 5) — ON for staging only, so the pilot
+      # can actually be tested. Production's render.yaml does not define
+      # this key at all, so production stays unset/false regardless of
+      # anything in this file.
+      - key: ENABLE_MOTION_LAB_API
+        value: "true"
+      # Left OFF even on staging by default — only turned on for a
+      # specific, time-boxed, synthetic-data migration test, then back off
+      # immediately (STAGING.md §7). Never "true" by default here.
+      - key: ENABLE_MOTION_LAB_MIGRATION
+        value: "false"
+      # Federated sign-in and email OTP — optional for a pilot (dedicated
+      # test accounts can always use email/password). Left `sync: false`
+      # so they default to unset unless an operator deliberately configures
+      # a sandbox credential for one of these providers.
+      - key: GOOGLE_CLIENT_IDS
+        sync: false
+      - key: APPLE_CLIENT_IDS
+        sync: false
+      - key: RESEND_API_KEY
+        sync: false
+      - key: MAIL_FROM
+        sync: false
+      # Deliberately NOT declared here: RAZORPAY_KEY_ID, RAZORPAY_KEY_SECRET,
+      # APPLE_IAP_SHARED_SECRET, APPLE_APP_STORE_ID. Omitting them from the
+      # Blueprint entirely (rather than declaring them as `sync: false`)
+      # means a fresh staging service starts with NO payment credentials
+      # at all — utils/razorpay.js's paymentsConfigured() reports `false`
+      # and every payment-initiating call fails closed (RazorpayConfigError)
+      # rather than silently succeeding against nothing. See Phase 6 of the
+      # Step 20A report for the full verification of this.

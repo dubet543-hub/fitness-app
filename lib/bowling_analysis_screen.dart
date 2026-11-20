@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import 'services/local_log_store.dart';
+import 'services/motion_lab_sync.dart';
+import 'models/motion_lab_models.dart';
 import 'core/theme.dart';
 import 'widgets/common_widgets.dart';
 import 'services/entitlements.dart';
@@ -63,7 +65,7 @@ class BowlingAnalysisScreen extends StatefulWidget {
   State<BowlingAnalysisScreen> createState() => _BowlingAnalysisScreenState();
 }
 
-class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
+class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with WidgetsBindingObserver {
   BowlingType _bowlingType = BowlingType.fast;
   _Phase _phase = _Phase.typeSelect;
 
@@ -91,15 +93,126 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
 
   _BowlingMetrics? _results;
   late final PoseDetector _poseDetector;
+  DateTime? _assessedAt;
+  DateTime? _lastAnalysisDate;
+
+  // Backend sync state for the just-completed assessment — see
+  // services/motion_lab_sync.dart.
+  String? _idempotencyKey;
+  bool _uploading = false;
+  MotionLabUploadOutcome? _uploadOutcome;
+  String? _uploadMessage;
+  DateTime? _uploadNextAvailableAt;
+
+  // Results saved on a previous visit that never got confirmed by the
+  // server. Checked once per visit; retried only on an explicit tap.
+  List<Map<String, dynamic>> _pendingEntries = [];
+  bool _retryingAllPending = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _poseDetector = PoseDetector(
       options: PoseDetectorOptions(mode: PoseDetectionMode.stream),
     );
     _initCamera();
+    _loadLastAnalysis();
+    _loadPendingEntries();
   }
+
+  // Step 19C.14 Phase 5 — see running_analysis_screen.dart's identical fix:
+  // the OS can tear down the native camera session while backgrounded,
+  // leaving _ctrl believing it's still active. An in-progress recording
+  // can't be meaningfully resumed after that, so it's stopped and the
+  // athlete returns to setup rather than resuming into a dead session.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      if (_ctrl == null) return;
+      if (_isStreaming) {
+        _isStreaming = false;
+        _ctrl!.stopImageStream().catchError((_) {});
+      }
+      _ctrl!.dispose();
+      _ctrl = null;
+      if (mounted && _phase == _Phase.recording) {
+        setState(() => _phase = _Phase.setup);
+      }
+    } else if (state == AppLifecycleState.resumed &&
+        _ctrl == null &&
+        (_phase == _Phase.typeSelect || _phase == _Phase.setup)) {
+      _initCamera();
+    }
+  }
+
+  Future<void> _loadPendingEntries() async {
+    final pending = await LocalLogStore.unsyncedBowlingEntries();
+    if (mounted) setState(() => _pendingEntries = pending);
+  }
+
+  Future<void> _retryAllPendingEntries() async {
+    if (_retryingAllPending || _pendingEntries.isEmpty) return;
+    setState(() => _retryingAllPending = true);
+    for (final entry in List.of(_pendingEntries)) {
+      final key = entry['idempotencyKey'];
+      final date = entry['date'];
+      final type = entry['type'];
+      if (key is! String || date is! String || type is! String) continue;
+      final assessedAt = DateTime.tryParse(date);
+      if (assessedAt == null) continue;
+      try {
+        await MotionLabSyncService.uploadBowling(
+          idempotencyKey: key,
+          assessedAt: assessedAt,
+          results: BowlingResults(
+            type: type,
+            trunkLean: _asDouble(entry['trunkLean']),
+            armArc: _asDouble(entry['armArc']),
+            frontKnee: _asDouble(entry['frontKnee']),
+            headPosition: _asDouble(entry['headPosition']),
+            bodyTilt: _asDouble(entry['bodyTilt']),
+          ),
+        );
+      } catch (_) {
+        // Best-effort — still-pending entries are reflected by the reload.
+      }
+    }
+    await _loadPendingEntries();
+    if (mounted) setState(() => _retryingAllPending = false);
+  }
+
+  static double _asDouble(dynamic v) => v is num ? v.toDouble() : 0.0;
+
+  /// Real "recent analysis" indicator — the most recent saved entry's date,
+  /// nothing invented.
+  Future<void> _loadLastAnalysis() async {
+    final history = await LocalLogStore.bowlingHistory();
+    if (!mounted || history.isEmpty) return;
+    final date = DateTime.tryParse(history.last['date'] as String? ?? '');
+    if (date != null) setState(() => _lastAnalysisDate = date);
+  }
+
+  static const _months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  String _fmtRelativeDate(DateTime d) {
+    final days = DateTime.now().difference(d).inDays;
+    if (days <= 0) return 'today';
+    if (days == 1) return 'yesterday';
+    if (days < 7) return '$days days ago';
+    return 'on ${d.day} ${_months[d.month - 1]}';
+  }
+
+  String _fmtAssessedDate(DateTime d) => '${d.day} ${_months[d.month - 1]} ${d.year}';
+
+  Widget _summaryTally(Color color, int count, String label) => Row(mainAxisSize: MainAxisSize.min, children: [
+    Container(width: 7, height: 7, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+    const SizedBox(width: 6),
+    Text('$count $label', style: const TextStyle(fontSize: 12.5, color: kTextSecondary)),
+  ]);
 
   Future<void> _initCamera() async {
     if (!await LocalLogStore.cameraConsent()) {
@@ -397,16 +510,90 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
       bodyTilt: _avg(_bodyTilts),
       framesAnalyzed: _frameCount,
     );
+    // Captured once so the on-screen summary and the saved history entry
+    // always agree on exactly when this assessment happened.
+    final now = DateTime.now();
+    _assessedAt = now;
+    final type = _bowlingType == BowlingType.fast ? 'fast' : 'spin';
+
+    // Generated and persisted BEFORE any network attempt, so a retry always
+    // reuses this exact key rather than minting a new one.
+    final idempotencyKey = MotionLabSyncService.newIdempotencyKey();
+    _idempotencyKey = idempotencyKey;
+
     unawaited(LocalLogStore.addBowlingEntry({
-      'date': DateTime.now().toIso8601String(),
-      'type': _bowlingType == BowlingType.fast ? 'fast' : 'spin',
+      'date': now.toIso8601String(),
+      'type': type,
       'trunkLean': _results!.trunkLean,
       'armArc': _results!.armArc,
       'frontKnee': _results!.frontKnee,
       'headPosition': _results!.headPosition,
       'bodyTilt': _results!.bodyTilt,
-    }));
+      'idempotencyKey': idempotencyKey,
+      'syncStatus': 'pending',
+    }).then((_) => _uploadToServer(
+          idempotencyKey: idempotencyKey,
+          assessedAt: now,
+          type: type,
+          trunkLean: _results!.trunkLean,
+          armArc: _results!.armArc,
+          frontKnee: _results!.frontKnee,
+          headPosition: _results!.headPosition,
+          bodyTilt: _results!.bodyTilt,
+        )));
     setState(() => _phase = _Phase.results);
+  }
+
+  /// Uploads this one completed assessment, reusing [idempotencyKey]
+  /// exactly as generated at save time. Never throws.
+  Future<void> _uploadToServer({
+    required String idempotencyKey,
+    required DateTime assessedAt,
+    required String type,
+    required double trunkLean,
+    required double armArc,
+    required double frontKnee,
+    required double headPosition,
+    required double bodyTilt,
+  }) async {
+    if (mounted) setState(() => _uploading = true);
+    final result = await MotionLabSyncService.uploadBowling(
+      idempotencyKey: idempotencyKey,
+      assessedAt: assessedAt,
+      results: BowlingResults(
+        type: type,
+        trunkLean: trunkLean,
+        armArc: armArc,
+        frontKnee: frontKnee,
+        headPosition: headPosition,
+        bodyTilt: bodyTilt,
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _uploading = false;
+      _uploadOutcome = result.outcome;
+      _uploadMessage = result.message;
+      _uploadNextAvailableAt = result.nextAvailableAt;
+    });
+  }
+
+  /// Manual retry only — never called automatically.
+  Future<void> _retryUpload() async {
+    final key = _idempotencyKey;
+    final r = _results;
+    final at = _assessedAt;
+    if (key == null || r == null || at == null || _uploading) return;
+    await _uploadToServer(
+      idempotencyKey: key,
+      assessedAt: at,
+      type: r.type == BowlingType.fast ? 'fast' : 'spin',
+      trunkLean: r.trunkLean,
+      armArc: r.armArc,
+      frontKnee: r.frontKnee,
+      headPosition: r.headPosition,
+      bodyTilt: r.bodyTilt,
+    );
   }
 
   @override
@@ -466,6 +653,7 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
           title: "Fast bowling",
           subtitle: "Pace, seam & swing bowlers",
           icon: Icons.flash_on_rounded,
+          accentColor: kWarn,
           metrics: const [
             "Trunk lean",
             "Arm arc",
@@ -480,6 +668,7 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
           title: "Spin bowling",
           subtitle: "Off-spin, leg-spin & left-arm spin",
           icon: Icons.rotate_right_rounded,
+          accentColor: kViolet,
           metrics: const [
             "Body rotation",
             "Arm arc",
@@ -489,7 +678,62 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
           ],
           onTap: () => _selectType(BowlingType.spin),
         ),
+        if (_lastAnalysisDate != null) ...[
+          const SizedBox(height: 16),
+          Row(children: [
+            const Icon(Icons.history_rounded, size: 15, color: kTextSecondary),
+            const SizedBox(width: 6),
+            Text('Last analyzed ${_fmtRelativeDate(_lastAnalysisDate!)}',
+                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: kTextSecondary)),
+          ]),
+        ],
+        if (_pendingEntries.isNotEmpty) ...[
+          const SizedBox(height: 16),
+          _buildPendingSyncBanner(),
+        ],
       ],
+    );
+  }
+
+  /// Minimal status row for results saved on this device but never
+  /// confirmed by the server — same visual language used across Posture
+  /// and Running's equivalent rows.
+  Widget _buildPendingSyncBanner() {
+    final count = _pendingEntries.length;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: kCard,
+        borderRadius: BorderRadius.circular(kRadius),
+        border: Border.all(color: kBorder, width: 0.6),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            const Icon(Icons.cloud_off_rounded, size: 16, color: kWarn),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                count == 1
+                    ? '1 previous result not yet synced'
+                    : '$count previous results not yet synced',
+                style: const TextStyle(color: kTextSecondary, fontSize: 13),
+              ),
+            ),
+            if (_retryingAllPending)
+              const SizedBox(
+                width: 14, height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2, color: kTextSecondary),
+              )
+            else
+              GestureDetector(
+                onTap: _retryAllPendingEntries,
+                child: const Text('Retry',
+                    style: TextStyle(color: kAccent, fontSize: 13, fontWeight: FontWeight.w600)),
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -742,11 +986,11 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          const CircularProgressIndicator(strokeWidth: 2),
+          const CircularProgressIndicator(strokeWidth: 2, color: kAccent),
           const SizedBox(height: 16),
           Text(
             "Analysing ${_bowlingType == BowlingType.fast ? 'fast' : 'spin'} bowling action...",
-            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: kTextPrimary),
+            style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: kTextPrimary),
           ),
           const SizedBox(height: 6),
           Text(
@@ -760,11 +1004,34 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
 
   // ── Results ───────────────────────────────────────────────────────────────
 
+  /// Same _Info calls _fastCards/_spinCards already make per card — reused
+  /// here only to tally colours for the summary, not to add any new
+  /// judgement beyond what each card already independently computes.
+  List<_Info> _infosFor(_BowlingMetrics m) => m.type == BowlingType.fast
+      ? [
+          _trunkFast(m.trunkLean),
+          _armFast(m.armArc),
+          _kneeFast(m.frontKnee),
+          _headInfo(m.headPosition),
+          _tiltFast(m.bodyTilt),
+        ]
+      : [
+          _trunkSpin(m.trunkLean),
+          _armSpin(m.armArc),
+          _kneeSpin(m.frontKnee),
+          _headInfo(m.headPosition),
+          _tiltSpin(m.bodyTilt),
+        ];
+
   Widget _buildResults() {
     final m = _results!;
     final isFast = m.type == BowlingType.fast;
     final overall = _overallFeedback(m);
     final cards = isFast ? _fastCards(m) : _spinCards(m);
+    final infos = _infosFor(m);
+    final goodCount = infos.where((i) => i.color == kSuccess).length;
+    final watchCount = infos.where((i) => i.color == kWarn).length;
+    final flaggedCount = infos.where((i) => i.color == kDanger).length;
 
     return ListView(
       physics: const BouncingScrollPhysics(),
@@ -797,10 +1064,21 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
         ),
         const SizedBox(height: 2),
         Text(
-          "${m.framesAnalyzed} frames analysed",
+          "${m.framesAnalyzed} frames analysed"
+          "${_assessedAt == null ? '' : ' · ${_fmtAssessedDate(_assessedAt!)}'}",
           style: const TextStyle(fontSize: 13, color: kTextSecondary),
         ),
-        const SizedBox(height: 20),
+        if (goodCount + watchCount + flaggedCount > 0) ...[
+          const SizedBox(height: 8),
+          Wrap(spacing: 14, runSpacing: 6, children: [
+            if (goodCount > 0) _summaryTally(kSuccess, goodCount, 'good'),
+            if (watchCount > 0) _summaryTally(kWarn, watchCount, 'to watch'),
+            if (flaggedCount > 0) _summaryTally(kDanger, flaggedCount, 'flagged'),
+          ]),
+        ],
+        const SizedBox(height: 6),
+        _buildSyncStatusRow(),
+        const SizedBox(height: 14),
 
         // Metric rows
         Container(
@@ -1105,6 +1383,70 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> {
     if (issues >= 1) return _OverallInfo(kWarn, "Minor adjustments needed");
     return _OverallInfo(kSuccess, "Good bowling action");
   }
+
+  /// The one status row this screen adds for backend sync — same visual
+  /// language as Posture/Running's equivalent rows.
+  Widget _buildSyncStatusRow() {
+    late final IconData icon;
+    late final Color iconColor;
+    late final String label;
+    Widget? trailing;
+
+    if (_uploading) {
+      icon = Icons.cloud_upload_outlined;
+      iconColor = kTextSecondary;
+      label = 'Saving to your account…';
+    } else {
+      switch (_uploadOutcome) {
+        case MotionLabUploadOutcome.synced:
+          icon = Icons.check_circle_rounded;
+          iconColor = kSuccess;
+          label = 'Saved to history · Synced';
+        case MotionLabUploadOutcome.pendingRetryable:
+          icon = Icons.cloud_off_rounded;
+          iconColor = kWarn;
+          label = 'Saved on this device · Not yet synced';
+          trailing = GestureDetector(
+            onTap: _retryUpload,
+            child: const Text('Retry',
+                style: TextStyle(color: kAccent, fontSize: 13, fontWeight: FontWeight.w600)),
+          );
+        case MotionLabUploadOutcome.rejected:
+          icon = Icons.info_outline_rounded;
+          iconColor = kWarn;
+          label = 'Saved on this device · ${_rejectionLabel()}';
+        case null:
+          icon = Icons.check_circle_rounded;
+          iconColor = kSuccess;
+          label = 'Saved to history';
+      }
+    }
+
+    final row = Row(
+      children: [
+        Icon(icon, size: 16, color: iconColor),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(label, style: const TextStyle(color: kTextSecondary, fontSize: 13)),
+        ),
+        if (trailing != null) trailing,
+      ],
+    );
+    final message = _uploadMessage;
+    return message == null ? row : Tooltip(message: message, child: row);
+  }
+
+  /// A short, safe-to-show explanation for a policy rejection — never the
+  /// raw server error text.
+  String _rejectionLabel() {
+    final next = _uploadNextAvailableAt;
+    if (next != null) {
+      final days = next.difference(DateTime.now()).inDays;
+      if (days > 0) return 'Available again in $days day${days == 1 ? '' : 's'}';
+      return 'Available again soon';
+    }
+    return 'Not available for your account right now';
+  }
 }
 
 // ── Type Card ─────────────────────────────────────────────────────────────────
@@ -1113,6 +1455,7 @@ class _TypeCard extends StatelessWidget {
   final String title;
   final String subtitle;
   final IconData icon;
+  final Color accentColor;
   final List<String> metrics;
   final VoidCallback onTap;
 
@@ -1120,6 +1463,7 @@ class _TypeCard extends StatelessWidget {
     required this.title,
     required this.subtitle,
     required this.icon,
+    required this.accentColor,
     required this.metrics,
     required this.onTap,
   });
@@ -1148,7 +1492,7 @@ class _TypeCard extends StatelessWidget {
               children: [
                 Padding(
                   padding: const EdgeInsets.only(top: 1),
-                  child: Icon(icon, color: kTextSecondary, size: 22),
+                  child: Icon(icon, color: accentColor, size: 22),
                 ),
                 const SizedBox(width: 16),
                 Expanded(

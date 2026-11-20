@@ -7,6 +7,17 @@ const path = require('path');
 
 const app = express();
 
+// Trusts exactly ONE hop in front of this server — Render's own edge proxy,
+// which is the only thing between this process and the internet (see
+// render.yaml). This is what makes req.ip (and the rate limiters in
+// middleware/rateLimit.js, which key on it) reflect the real client address
+// Render observed, rather than Render's own proxy IP for every request.
+// Deliberately a bounded number, not `true` (which would trust the ENTIRE
+// X-Forwarded-For chain, letting a client forge its own apparent IP by
+// sending its own X-Forwarded-For header — exactly what "do not blindly
+// enable broad trust proxy settings" warns against).
+app.set('trust proxy', 1);
+
 // ── Middleware ─────────────────────────────────────────────────────────────────
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors({
@@ -37,6 +48,17 @@ app.use('/api/sessions', require('./routes/sessions'));
 app.use('/api/body-composition', require('./routes/bodyComposition'));
 app.use('/api/subscription', require('./routes/subscription'));
 app.use('/api/admin', require('./routes/admin'));
+// Motion Lab (Step 19C.2/19C.3) — implemented and tested, including
+// server-side release-holdback, subscription and 14-day cooldown
+// enforcement, but still deliberately NOT wired into the live server by
+// default. Reason: every athlete's MotionLabCooldown state starts empty on
+// this collection, so turning this on today would silently grant a fresh
+// cooldown to anyone who already has local (on-device) Motion Lab history —
+// see Step 19C.3's report for the required migration step before this may
+// ever be set in the real deployment.
+if (process.env.ENABLE_MOTION_LAB_API === 'true') {
+  app.use('/api/motion-lab', require('./routes/motionLab'));
+}
 
 // Public legal pages (hosted URLs for the app stores) — before the SPA catch-all
 app.use('/', require('./routes/legal'));
@@ -53,10 +75,28 @@ app.use((err, req, res, _next) => {
 // ── Start ──────────────────────────────────────────────────────────────────────
 const PORT = process.env.PORT || 3000;
 
+// Step 19C.14 Phase 3 — staging and production are separated purely by
+// configuration (no separate code path exists, or should exist — see
+// STAGING.md), so the only way to actually VERIFY at a glance that a
+// running process is pointed where it's supposed to be is to make the
+// active database and feature flags impossible to miss in its own logs.
+// Never logs MONGODB_URI itself (it carries credentials) — only the
+// database name parsed out of it, which is exactly what distinguishes a
+// staging run from production.
+function logActiveEnvironment() {
+  const uri = process.env.MONGODB_URI || '';
+  const dbNameMatch = uri.match(/\/([^/?]+)(\?|$)/);
+  const dbName = dbNameMatch ? dbNameMatch[1] : '(unknown — check MONGODB_URI)';
+  console.log(`✓ Database: ${dbName}`);
+  console.log(`✓ Motion Lab API: ${process.env.ENABLE_MOTION_LAB_API === 'true' ? 'ENABLED' : 'disabled'}`);
+  console.log(`✓ Motion Lab migration endpoint: ${process.env.ENABLE_MOTION_LAB_MIGRATION === 'true' ? 'ENABLED' : 'disabled'}`);
+}
+
 mongoose.connect(process.env.MONGODB_URI)
   .then(async () => {
     console.log('✓ MongoDB connected');
-    await seedAdmin();
+    logActiveEnvironment();
+    await require('./utils/seedAdmin').seedAdmin();
     await require('./utils/entitlements').seedBilling();
 
     const server = app.listen(PORT, '::', () => console.log(`✓ Server running → port ${PORT} (dual-stack IPv4 + IPv6, reachable on your LAN)`));
@@ -90,17 +130,3 @@ mongoose.connect(process.env.MONGODB_URI)
     console.error('✗ MongoDB connection failed:', err.message);
     process.exit(1);
   });
-
-async function seedAdmin() {
-  const User = require('./models/User');
-  const exists = await User.findOne({ role: 'admin' });
-  if (!exists) {
-    await User.create({
-      name: 'Admin',
-      email: process.env.ADMIN_EMAIL || 'admin@solidcore.com',
-      password: process.env.ADMIN_PASSWORD || 'SolidCore@2024',
-      role: 'admin',
-    });
-    console.log(`✓ Admin seeded → ${process.env.ADMIN_EMAIL || 'admin@solidcore.com'}`);
-  }
-}

@@ -14,6 +14,20 @@ router.use(authenticate, requireAdmin);
 const adminSubscriptions = require('./adminSubscriptions');
 router.use(adminSubscriptions);
 
+// Motion Lab pilot allowlist management (Step 19C.11) — always available
+// to an admin; see routes/motionLabPilot.js for why editing this list is
+// safe regardless of the feature flags below.
+router.use('/motion-lab', require('./motionLabPilot'));
+
+// Trusted Motion Lab legacy-history migration (Step 19C.8) — a distinct
+// permission boundary from the athlete-facing Motion Lab API: reachable
+// only by an authenticated admin (inherits authenticate+requireAdmin
+// above), and only when explicitly enabled, independent of
+// ENABLE_MOTION_LAB_API. Mounts at /api/admin/motion-lab/migrate.
+if (process.env.ENABLE_MOTION_LAB_MIGRATION === 'true') {
+  router.use('/motion-lab', require('./motionLabMigration'));
+}
+
 // ── Athletes ───────────────────────────────────────────────────────────────────
 
 // GET /api/admin/athletes

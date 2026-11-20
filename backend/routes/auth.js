@@ -8,14 +8,21 @@ const { authenticate } = require('../middleware/auth');
 const { verifyIdentityToken, SocialAuthConfigError } = require('../utils/socialAuth');
 const { sendOtpEmail, MailerConfigError } = require('../utils/mailer');
 const { startTrial } = require('../utils/entitlements');
+const {
+  loginLimiter, registerLimiter, otpRequestLimiter, otpVerifyLimiter,
+  changePasswordLimiter, federatedLimiter,
+} = require('../middleware/rateLimit');
 
-const sign = (id) =>
-  jwt.sign({ id }, process.env.JWT_SECRET, {
+// Step 19C.11: embeds the user's CURRENT tokenVersion at mint time, so
+// middleware/auth.js's authenticate can tell a token minted before a
+// later password change from one minted after it.
+const sign = (user) =>
+  jwt.sign({ id: user._id, tokenVersion: user.tokenVersion ?? 0 }, process.env.JWT_SECRET, {
     expiresIn: process.env.JWT_EXPIRES_IN || '7d',
   });
 
 // POST /api/auth/register  — public self-signup (creates an athlete account)
-router.post('/register', async (req, res) => {
+router.post('/register', registerLimiter, async (req, res) => {
   try {
     const { name, email, password, sport } = req.body;
     if (!name || !email || !password)
@@ -38,7 +45,7 @@ router.post('/register', async (req, res) => {
     await startTrial(user._id); // every new user gets the free month
 
     res.status(201).json({
-      token: sign(user._id),
+      token: sign(user),
       user:  { id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl },
     });
   } catch (err) {
@@ -47,7 +54,7 @@ router.post('/register', async (req, res) => {
 });
 
 // POST /api/auth/login  — web email + password
-router.post('/login', async (req, res) => {
+router.post('/login', loginLimiter, async (req, res) => {
   try {
     const { email, password } = req.body;
     if (!email || !password)
@@ -61,7 +68,7 @@ router.post('/login', async (req, res) => {
       return res.status(403).json({ error: 'Account deactivated. Contact admin.' });
 
     res.json({
-      token: sign(user._id),
+      token: sign(user),
       user:  { id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl },
     });
   } catch (err) {
@@ -134,7 +141,7 @@ function federatedRoute(provider) {
         return res.status(400).json({ error: 'No email address available for this account.' });
 
       res.json({
-        token: sign(user._id),
+        token: sign(user),
         user:  { id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl },
       });
     } catch (err) {
@@ -167,10 +174,10 @@ function federatedRoute(provider) {
 }
 
 // POST /api/auth/google  — body: { idToken }
-router.post('/google', federatedRoute('google'));
+router.post('/google', federatedLimiter, federatedRoute('google'));
 
 // POST /api/auth/apple   — body: { identityToken, name? }
-router.post('/apple', federatedRoute('apple'));
+router.post('/apple', federatedLimiter, federatedRoute('apple'));
 
 // ── Email OTP sign-in / sign-up ─────────────────────────────────────────────
 //
@@ -184,7 +191,7 @@ const OTP_RESEND_MS   = 60 * 1000;
 const OTP_MAX_ATTEMPTS = 5;
 
 // POST /api/auth/otp/request  — body: { email }
-router.post('/otp/request', async (req, res) => {
+router.post('/otp/request', otpRequestLimiter, async (req, res) => {
   try {
     const email = String(req.body.email || '').toLowerCase().trim();
     if (!email || !email.includes('@'))
@@ -215,7 +222,7 @@ router.post('/otp/request', async (req, res) => {
 });
 
 // POST /api/auth/otp/verify  — body: { email, code }
-router.post('/otp/verify', async (req, res) => {
+router.post('/otp/verify', otpVerifyLimiter, async (req, res) => {
   try {
     const email = String(req.body.email || '').toLowerCase().trim();
     const code  = String(req.body.code || '').trim();
@@ -249,7 +256,7 @@ router.post('/otp/verify', async (req, res) => {
       return res.status(403).json({ error: 'Account deactivated. Contact admin.' });
 
     res.json({
-      token: sign(user._id),
+      token: sign(user),
       user:  { id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl },
     });
   } catch (err) {
@@ -278,7 +285,7 @@ router.patch('/me', authenticate, async (req, res) => {
 });
 
 // POST /api/auth/change-password
-router.post('/change-password', authenticate, async (req, res) => {
+router.post('/change-password', authenticate, changePasswordLimiter, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body;
     if (!currentPassword || !newPassword)
@@ -292,7 +299,31 @@ router.post('/change-password', authenticate, async (req, res) => {
 
     user.password = newPassword; // re-hashed by the pre-save hook
     await user.save();
-    res.json({ message: 'Password updated' });
+
+    // Step 19C.12: tokenVersion is incremented via an atomic $inc, as its
+    // own, separate update — not a read-then-write (user.tokenVersion++;
+    // save()). A plain read-modify-write has a real race under truly
+    // concurrent requests (two password-change calls both reading the
+    // same starting value and writing the same incremented result loses
+    // one of the two increments). $inc is applied atomically by MongoDB
+    // itself regardless of ordering, so N concurrent requests always
+    // produce exactly N increments. passwordChangedAt is the exact,
+    // un-backdated instant of this change — see middleware/auth.js for
+    // why no backdating margin is needed (or safe) any more.
+    const updated = await User.findByIdAndUpdate(
+      user._id,
+      { $inc: { tokenVersion: 1 }, $set: { passwordChangedAt: new Date() } },
+      { new: true },
+    );
+
+    // The CURRENT request's own token was minted with the now-stale
+    // tokenVersion too — without a fresh one, this device would be
+    // unexpectedly signed out on its very next request, right after the
+    // user successfully changed their own password. Mint and return a new
+    // one, carrying the just-incremented version, so this session keeps
+    // working; every OTHER device/session is correctly signed out and
+    // must re-authenticate.
+    res.json({ message: 'Password updated', token: sign(updated) });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

@@ -1,0 +1,13 @@
+{
+  "_comment": "Step 20A — template for a STAGING build only. This file is never bundled by the real app (it is deliberately NOT listed in pubspec.yaml's assets:), so it has zero effect until an operator copies it over assets/config.json for a one-off staging build. ALWAYS restore the real assets/config.json (git checkout -- assets/config.json) before building anything meant for real users — never commit this content over the real file.",
+
+  "API_BASE_URL": "https://<staging-service>.onrender.com/api",
+
+  "MOTION_LAB_SERVER_ELIGIBILITY": "true",
+
+  "GOOGLE_SERVER_CLIENT_ID": "914527293028-etrijhbno16i334gfhh497e1fph2hhg3.apps.googleusercontent.com",
+  "GOOGLE_IOS_CLIENT_ID": "914527293028-t309m3c9465moiiefhmmbvvindtnvieh.apps.googleusercontent.com",
+
+  "APPLE_SERVICE_ID": "",
+  "APPLE_REDIRECT_URI": ""
+}

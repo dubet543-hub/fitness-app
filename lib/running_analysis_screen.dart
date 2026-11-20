@@ -8,6 +8,8 @@ import 'package:flutter/services.dart';
 import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import 'services/local_log_store.dart';
+import 'services/motion_lab_sync.dart';
+import 'models/motion_lab_models.dart';
 import 'core/theme.dart';
 import 'widgets/common_widgets.dart';
 import 'services/entitlements.dart';
@@ -64,7 +66,7 @@ class RunningAnalysisScreen extends StatefulWidget {
   State<RunningAnalysisScreen> createState() => _RunningAnalysisScreenState();
 }
 
-class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
+class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with WidgetsBindingObserver {
   late _AnalysisPhase _phase;
   CameraController? _controller;
   Future<void>? _initializeControllerFuture;
@@ -92,16 +94,131 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
 
   late final PoseDetector _poseDetector;
   RunningMetrics? _results;
+  DateTime? _assessedAt;
+  DateTime? _lastAnalysisDate;
+
+  // Backend sync state for the just-completed assessment — see
+  // services/motion_lab_sync.dart. Independent of local saving, which
+  // always succeeds on-device regardless of these.
+  String? _idempotencyKey;
+  bool _uploading = false;
+  MotionLabUploadOutcome? _uploadOutcome;
+  String? _uploadMessage;
+  DateTime? _uploadNextAvailableAt;
+
+  // Results saved on a previous visit that never got confirmed by the
+  // server (backed out before upload finished, or the app closed while
+  // offline). Checked once per visit to the setup screen; retried only on
+  // an explicit tap, never automatically.
+  List<Map<String, dynamic>> _pendingEntries = [];
+  bool _retryingAllPending = false;
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _phase = _AnalysisPhase.setup;
     _initializeCamera();
+    _loadLastAnalysis();
+    _loadPendingEntries();
     _poseDetector = PoseDetector(
       options: PoseDetectorOptions(mode: PoseDetectionMode.stream),
     );
   }
+
+  // Step 19C.14 Phase 5 — the OS can suspend/reclaim the native camera
+  // session while backgrounded (phone call, notification, app switch),
+  // leaving this CameraController believing it's still active. An
+  // in-progress recording can't be meaningfully resumed after that, so it's
+  // stopped and the athlete returns to setup to start a fresh capture,
+  // rather than resuming into a camera session the OS already tore down.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      if (_controller == null) return;
+      if (_isStreaming) {
+        _isStreaming = false;
+        _controller!.stopImageStream().catchError((_) {});
+      }
+      _controller!.dispose();
+      _controller = null;
+      if (mounted && _phase == _AnalysisPhase.recording) {
+        setState(() => _phase = _AnalysisPhase.setup);
+      }
+    } else if (state == AppLifecycleState.resumed && _controller == null && _phase == _AnalysisPhase.setup) {
+      _initializeCamera();
+    }
+  }
+
+  Future<void> _loadPendingEntries() async {
+    final pending = await LocalLogStore.unsyncedRunningEntries();
+    if (mounted) setState(() => _pendingEntries = pending);
+  }
+
+  Future<void> _retryAllPendingEntries() async {
+    if (_retryingAllPending || _pendingEntries.isEmpty) return;
+    setState(() => _retryingAllPending = true);
+    for (final entry in List.of(_pendingEntries)) {
+      final key = entry['idempotencyKey'];
+      final date = entry['date'];
+      if (key is! String || date is! String) continue;
+      final assessedAt = DateTime.tryParse(date);
+      if (assessedAt == null) continue;
+      try {
+        await MotionLabSyncService.uploadRunning(
+          idempotencyKey: key,
+          assessedAt: assessedAt,
+          results: RunningResults(
+            trunkLean: _asDouble(entry['trunkLean']),
+            kneeDrive: _asDouble(entry['kneeDrive']),
+            hipDrop: _asDouble(entry['hipDrop']),
+            armSwing: _asDouble(entry['armSwing']),
+            headPosition: _asDouble(entry['headPosition']),
+            footStrike: entry['footStrike'] as String? ?? '',
+            cadence: _asDouble(entry['cadence']),
+            overallScore: _asDouble(entry['overallScore']),
+          ),
+        );
+      } catch (_) {
+        // Best-effort — still-pending entries are simply reflected by the
+        // reload below.
+      }
+    }
+    await _loadPendingEntries();
+    if (mounted) setState(() => _retryingAllPending = false);
+  }
+
+  static double _asDouble(dynamic v) => v is num ? v.toDouble() : 0.0;
+
+  /// Real "recent analysis" indicator for the setup screen — the most
+  /// recent saved entry's date, nothing invented.
+  Future<void> _loadLastAnalysis() async {
+    final history = await LocalLogStore.runningHistory();
+    if (!mounted || history.isEmpty) return;
+    final date = DateTime.tryParse(history.last['date'] as String? ?? '');
+    if (date != null) setState(() => _lastAnalysisDate = date);
+  }
+
+  static const _months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  String _fmtRelativeDate(DateTime d) {
+    final days = DateTime.now().difference(d).inDays;
+    if (days <= 0) return 'today';
+    if (days == 1) return 'yesterday';
+    if (days < 7) return '$days days ago';
+    return 'on ${d.day} ${_months[d.month - 1]}';
+  }
+
+  String _fmtAssessedDate(DateTime d) => '${d.day} ${_months[d.month - 1]} ${d.year}';
+
+  Widget _summaryTally(Color color, int count, String label) => Row(mainAxisSize: MainAxisSize.min, children: [
+    Container(width: 7, height: 7, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+    const SizedBox(width: 6),
+    Text('$count $label', style: const TextStyle(fontSize: 12.5, color: kTextSecondary)),
+  ]);
 
   Future<void> _initializeCamera() async {
     if (!await LocalLogStore.cameraConsent()) {
@@ -436,8 +553,19 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
       overallScore: overallScore,
     );
 
+    // Captured once so the on-screen summary and the saved history entry
+    // always agree on exactly when this assessment happened.
+    final now = DateTime.now();
+    _assessedAt = now;
+
+    // Generated and persisted BEFORE any network attempt, so a retry
+    // (manual tap, or on returning to this screen after an app restart)
+    // always reuses this exact key rather than minting a new one.
+    final idempotencyKey = MotionLabSyncService.newIdempotencyKey();
+    _idempotencyKey = idempotencyKey;
+
     unawaited(LocalLogStore.addRunningEntry({
-      'date': DateTime.now().toIso8601String(),
+      'date': now.toIso8601String(),
       'trunkLean': trunkLean,
       'kneeDrive': kneeDrive,
       'hipDrop': hipDrop,
@@ -446,17 +574,96 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
       'footStrike': dominantStrike,
       'cadence': cadence,
       'overallScore': overallScore,
-    }));
+      'idempotencyKey': idempotencyKey,
+      'syncStatus': 'pending',
+    }).then((_) => _uploadToServer(
+          idempotencyKey: idempotencyKey,
+          assessedAt: now,
+          trunkLean: trunkLean,
+          kneeDrive: kneeDrive,
+          hipDrop: hipDrop,
+          armSwing: armSwing,
+          headPosition: headPosition,
+          footStrike: dominantStrike,
+          cadence: cadence,
+          overallScore: overallScore,
+        )));
 
     if (mounted) setState(() => _phase = _AnalysisPhase.results);
   }
 
+  /// Uploads this one completed assessment, reusing [idempotencyKey]
+  /// exactly as generated at save time. Never throws — every outcome,
+  /// including an unreachable backend, updates the status row rather than
+  /// surfacing an error dialog; the result is already safe on this device
+  /// either way.
+  Future<void> _uploadToServer({
+    required String idempotencyKey,
+    required DateTime assessedAt,
+    required double trunkLean,
+    required double kneeDrive,
+    required double hipDrop,
+    required double armSwing,
+    required double headPosition,
+    required String footStrike,
+    required double cadence,
+    required double overallScore,
+  }) async {
+    if (mounted) setState(() => _uploading = true);
+    final result = await MotionLabSyncService.uploadRunning(
+      idempotencyKey: idempotencyKey,
+      assessedAt: assessedAt,
+      results: RunningResults(
+        trunkLean: trunkLean,
+        kneeDrive: kneeDrive,
+        hipDrop: hipDrop,
+        armSwing: armSwing,
+        headPosition: headPosition,
+        footStrike: footStrike,
+        cadence: cadence,
+        overallScore: overallScore,
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _uploading = false;
+      _uploadOutcome = result.outcome;
+      _uploadMessage = result.message;
+      _uploadNextAvailableAt = result.nextAvailableAt;
+    });
+  }
+
+  /// Manual retry only — never called automatically. Reuses the same
+  /// idempotency key and the same already-computed results.
+  Future<void> _retryUpload() async {
+    final key = _idempotencyKey;
+    final r = _results;
+    final at = _assessedAt;
+    if (key == null || r == null || at == null || _uploading) return;
+    await _uploadToServer(
+      idempotencyKey: key,
+      assessedAt: at,
+      trunkLean: r.trunkLean,
+      kneeDrive: r.kneeDriver,
+      hipDrop: r.hipDrop,
+      armSwing: r.armSwing,
+      headPosition: r.headPosition,
+      footStrike: r.footStrike,
+      cadence: r.cadence,
+      overallScore: r.overallScore,
+    );
+  }
+
   void _reset() {
-    setState(() => _phase = _AnalysisPhase.setup);
+    setState(() {
+      _phase = _AnalysisPhase.setup;
+      _lastAnalysisDate = _assessedAt ?? _lastAnalysisDate;
+    });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     if (_isStreaming) {
       _isStreaming = false;
       _controller?.stopImageStream().catchError((_) {});
@@ -623,6 +830,25 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
           "Record a 10-second running session from the side view",
           style: TextStyle(fontSize: 15, color: kTextSecondary, height: 1.4),
         ),
+        const SizedBox(height: 4),
+        const Text(
+          "Measures trunk lean, knee drive, hip drop, arm swing, head position, "
+          "foot strike and estimated cadence from your running form.",
+          style: TextStyle(fontSize: 13, color: kTextSecondary, height: 1.4),
+        ),
+        if (_lastAnalysisDate != null) ...[
+          const SizedBox(height: 10),
+          Row(children: [
+            const Icon(Icons.history_rounded, size: 15, color: kTextSecondary),
+            const SizedBox(width: 6),
+            Text('Last analyzed ${_fmtRelativeDate(_lastAnalysisDate!)}',
+                style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: kTextSecondary)),
+          ]),
+        ],
+        if (_pendingEntries.isNotEmpty) ...[
+          const SizedBox(height: 10),
+          _buildPendingSyncBanner(),
+        ],
         const SizedBox(height: 24),
         _buildInstructionCard(
           icon: Icons.videocam_outlined,
@@ -657,6 +883,49 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
           label: const Text("Start recording"),
         ),
       ],
+    );
+  }
+
+  /// Minimal status row for results saved on this device but never
+  /// confirmed by the server — same visual language used for Posture's
+  /// equivalent row (kWarn icon, kTextSecondary caption, kAccent tap
+  /// target), so Running doesn't invent a second one.
+  Widget _buildPendingSyncBanner() {
+    final count = _pendingEntries.length;
+    return DecoratedBox(
+      decoration: BoxDecoration(
+        color: kCard,
+        borderRadius: BorderRadius.circular(kRadius),
+        border: Border.all(color: kBorder, width: 0.6),
+      ),
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            const Icon(Icons.cloud_off_rounded, size: 16, color: kWarn),
+            const SizedBox(width: 8),
+            Expanded(
+              child: Text(
+                count == 1
+                    ? '1 previous result not yet synced'
+                    : '$count previous results not yet synced',
+                style: const TextStyle(color: kTextSecondary, fontSize: 13),
+              ),
+            ),
+            if (_retryingAllPending)
+              const SizedBox(
+                width: 14, height: 14,
+                child: CircularProgressIndicator(strokeWidth: 2, color: kTextSecondary),
+              )
+            else
+              GestureDetector(
+                onTap: _retryAllPendingEntries,
+                child: const Text('Retry',
+                    style: TextStyle(color: kAccent, fontSize: 13, fontWeight: FontWeight.w600)),
+              ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -865,11 +1134,16 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
-          const CircularProgressIndicator(strokeWidth: 2),
+          const CircularProgressIndicator(strokeWidth: 2, color: kAccent),
           const SizedBox(height: 16),
           Text(
             "Analyzing $_frameCount frames...",
-            style: const TextStyle(fontSize: 15, color: kTextSecondary),
+            style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary),
+          ),
+          const SizedBox(height: 4),
+          const Text(
+            "Usually takes a moment",
+            style: TextStyle(fontSize: 13, color: kTextSecondary),
           ),
         ],
       ),
@@ -883,11 +1157,15 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
       return const Center(child: CircularProgressIndicator());
     }
 
+    // "(left)" / "(left foot)" — these two are genuinely only measured from
+    // the left limb (confirmed in _extractMetrics: right-side landmarks are
+    // extracted but never used), so the label says so rather than implying
+    // a bilateral measurement that was never made.
     final metrics = [
       ('trunk_lean', 'Trunk lean', "${_results!.trunkLean.toStringAsFixed(1)}°"),
       ('knee_drive', 'Knee drive', "${_results!.kneeDriver.toStringAsFixed(0)}%"),
       ('hip_drop', 'Hip drop', "${_results!.hipDrop.toStringAsFixed(1)}%"),
-      ('arm_swing', 'Arm swing', "${_results!.armSwing.toStringAsFixed(1)}°"),
+      ('arm_swing', 'Arm swing (left)', "${_results!.armSwing.toStringAsFixed(1)}°"),
       ('head_position', 'Head position', "${_results!.headPosition.toStringAsFixed(1)}°"),
     ];
 
@@ -913,7 +1191,7 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
 
       // Foot strike
       _MetricCard(
-        label: "Foot strike",
+        label: "Foot strike (left foot)",
         value: footLabel,
         status: footStatus,
         feedback: _getFootStrikeFeedback(_results!.footStrike),
@@ -927,13 +1205,44 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
         status: cadenceStatus,
         feedback: _getStrikeFeedback(_results!.cadence),
         statusColor: _statusColor(cadenceStatus),
+        caption: "Approximated from how many frames detected a pose during "
+            "recording, not a direct stride count.",
       ),
     ];
+
+    final allStatuses = [
+      ...metrics.map((m) => _getMetricStatus(m.$1, double.parse(m.$3.replaceAll(RegExp(r'[^0-9.]'), '')))),
+      footStatus,
+      cadenceStatus,
+    ];
+    final goodCount = allStatuses.where((s) => s == 'good').length;
+    final fairCount = allStatuses.where((s) => s == 'fair').length;
+    final poorCount = allStatuses.where((s) => s == 'poor').length;
 
     return ListView(
       physics: const BouncingScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(kGutter, 12, kGutter, 24),
       children: [
+        // Assessment summary — real date (captured once, shared with the
+        // saved history entry) and a tally of the statuses already computed
+        // for each card below, not a new judgement.
+        const Text('RUNNING SUMMARY',
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
+        const SizedBox(height: 4),
+        Text(
+          'Running form analysis${_assessedAt == null ? '' : ' · ${_fmtAssessedDate(_assessedAt!)}'} · ${allStatuses.length} measurements',
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kTextPrimary),
+        ),
+        const SizedBox(height: 8),
+        Wrap(spacing: 14, runSpacing: 6, children: [
+          if (goodCount > 0) _summaryTally(kSuccess, goodCount, 'good'),
+          if (fairCount > 0) _summaryTally(kWarn, fairCount, 'fair'),
+          if (poorCount > 0) _summaryTally(kDanger, poorCount, 'poor'),
+        ]),
+        const SizedBox(height: 6),
+        _buildSyncStatusRow(),
+        const SizedBox(height: 12),
+
         // Overall score
         Container(
           padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
@@ -1067,6 +1376,71 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> {
       return "High cadence—may indicate short strides, focus on power";
     }
   }
+
+  /// The one status row this screen adds for backend sync — same visual
+  /// language as Posture's equivalent row (kSuccess/kWarn icon,
+  /// kTextSecondary caption, kAccent tap target), no new surfaces.
+  Widget _buildSyncStatusRow() {
+    late final IconData icon;
+    late final Color iconColor;
+    late final String label;
+    Widget? trailing;
+
+    if (_uploading) {
+      icon = Icons.cloud_upload_outlined;
+      iconColor = kTextSecondary;
+      label = 'Saving to your account…';
+    } else {
+      switch (_uploadOutcome) {
+        case MotionLabUploadOutcome.synced:
+          icon = Icons.check_circle_rounded;
+          iconColor = kSuccess;
+          label = 'Saved to history · Synced';
+        case MotionLabUploadOutcome.pendingRetryable:
+          icon = Icons.cloud_off_rounded;
+          iconColor = kWarn;
+          label = 'Saved on this device · Not yet synced';
+          trailing = GestureDetector(
+            onTap: _retryUpload,
+            child: const Text('Retry',
+                style: TextStyle(color: kAccent, fontSize: 13, fontWeight: FontWeight.w600)),
+          );
+        case MotionLabUploadOutcome.rejected:
+          icon = Icons.info_outline_rounded;
+          iconColor = kWarn;
+          label = 'Saved on this device · ${_rejectionLabel()}';
+        case null:
+          icon = Icons.check_circle_rounded;
+          iconColor = kSuccess;
+          label = 'Saved to history';
+      }
+    }
+
+    final row = Row(
+      children: [
+        Icon(icon, size: 16, color: iconColor),
+        const SizedBox(width: 6),
+        Expanded(
+          child: Text(label, style: const TextStyle(color: kTextSecondary, fontSize: 13)),
+        ),
+        if (trailing != null) trailing,
+      ],
+    );
+    final message = _uploadMessage;
+    return message == null ? row : Tooltip(message: message, child: row);
+  }
+
+  /// A short, safe-to-show explanation for a policy rejection — never the
+  /// raw server error text.
+  String _rejectionLabel() {
+    final next = _uploadNextAvailableAt;
+    if (next != null) {
+      final days = next.difference(DateTime.now()).inDays;
+      if (days > 0) return 'Available again in $days day${days == 1 ? '' : 's'}';
+      return 'Available again soon';
+    }
+    return 'Not available for your account right now';
+  }
 }
 
 // ── Shared camera control widgets ─────────────────────────────────────────────
@@ -1178,6 +1552,7 @@ class _MetricCard extends StatelessWidget {
   final String status;
   final String feedback;
   final Color statusColor;
+  final String? caption;
 
   const _MetricCard({
     required this.label,
@@ -1185,6 +1560,7 @@ class _MetricCard extends StatelessWidget {
     required this.status,
     required this.feedback,
     required this.statusColor,
+    this.caption,
   });
 
   @override
@@ -1246,6 +1622,13 @@ class _MetricCard extends StatelessWidget {
             feedback,
             style: const TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4),
           ),
+          if (caption != null) ...[
+            const SizedBox(height: 4),
+            Text(
+              caption!,
+              style: const TextStyle(fontSize: 12, color: kTextMuted, height: 1.3),
+            ),
+          ],
         ],
       ),
     );

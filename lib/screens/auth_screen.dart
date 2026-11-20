@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import '../api_service.dart';
 import '../core/theme.dart';
@@ -36,6 +38,9 @@ class _AuthScreenState extends State<AuthScreen> {
   }
 
   Future<void> _restoreSession() async {
+    // One-time (then a no-op forever after) cleanup for a device upgrading
+    // from before Step 19C.7 — see LocalLogStore.purgeLegacyPlaintextPassword.
+    unawaited(LocalLogStore.purgeLegacyPlaintextPassword());
     final token = await ApiService.getToken();
     ApiUser? user;
     if (token != null) {
@@ -50,6 +55,11 @@ class _AuthScreenState extends State<AuthScreen> {
       }
       if (user != null) EntitlementsService.load(refresh: true).ignore();
     }
+    // Scopes the Bio Lab local history (Posture/Running/Bowling/BCA) to this
+    // account, or to "no account" (null) if the session didn't restore —
+    // this must happen before anything under MainShell can read that
+    // history. See local_log_store.dart's account-isolation note.
+    LocalLogStore.setCurrentAccount(user?.id);
     final accepted = await LocalLogStore.hasAcceptedLegal(kLegalVersion);
     if (mounted) {
       setState(() {
@@ -64,6 +74,7 @@ class _AuthScreenState extends State<AuthScreen> {
     final result = await ApiService.login(email: email, password: password);
     AthleteMetricsService.invalidate(); // drop any prior user's cached metrics
     await EntitlementsService.invalidate();
+    LocalLogStore.setCurrentAccount(result.user.id);
     EntitlementsService.load(refresh: true).ignore(); // prime plan gates
     if (mounted) setState(() { _user = result.user; _needsLegal = false; });
   }
@@ -75,6 +86,7 @@ class _AuthScreenState extends State<AuthScreen> {
     if (result == null) return false;
     AthleteMetricsService.invalidate();
     await EntitlementsService.invalidate();
+    LocalLogStore.setCurrentAccount(result.user.id);
     EntitlementsService.load(refresh: true).ignore();
     if (mounted) setState(() { _user = result.user; _needsLegal = false; });
     return true;
@@ -85,6 +97,7 @@ class _AuthScreenState extends State<AuthScreen> {
       name: name, email: email, password: password, sport: sport);
     AthleteMetricsService.invalidate();
     await EntitlementsService.invalidate();
+    LocalLogStore.setCurrentAccount(result.user.id);
     EntitlementsService.load(refresh: true).ignore();
     if (mounted) {
       setState(() { _user = result.user; _needsLegal = false; _showRegister = false; });
@@ -99,15 +112,29 @@ class _AuthScreenState extends State<AuthScreen> {
     final result = await ApiService.verifyOtp(email: email, code: code);
     AthleteMetricsService.invalidate();
     await EntitlementsService.invalidate();
+    LocalLogStore.setCurrentAccount(result.user.id);
     EntitlementsService.load(refresh: true).ignore();
     if (mounted) setState(() { _user = result.user; _needsLegal = false; _showOtp = false; });
   }
 
   Future<void> _signOut() async {
     await ApiService.clearSession();
+    // A "remember me" password must not outlive an explicit sign-out — it
+    // would otherwise stay saved on-device and silently pre-fill the login
+    // form for the next person who opens the app on this phone.
+    await LocalLogStore.clearCredentials();
+    // Consent flags and today's recovery-log gate are not account-scoped
+    // (see local_log_store.dart) — clear them explicitly so the next
+    // account to sign in on this device never inherits this account's
+    // choices. The Bio Lab assessment histories themselves need no action
+    // here: they are account-scoped and untouched by a sign-out, so this
+    // account's own saved results are exactly where they'll be when it
+    // signs back in.
+    await LocalLogStore.clearAccountSwitchState();
     await SocialAuth.signOut(); // so the next Google sign-in re-shows the picker
     AthleteMetricsService.invalidate();
     await EntitlementsService.invalidate();
+    LocalLogStore.setCurrentAccount(null);
     if (mounted) setState(() { _user = null; _needsLegal = false; });
   }
 

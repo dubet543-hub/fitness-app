@@ -1,8 +1,12 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter/services.dart' show rootBundle;
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
+
+import 'models/motion_lab_models.dart';
+import 'services/secure_token_store.dart';
 
 // Change this to your backend host when deploying.
 // For local dev with Android emulator use http://10.0.2.2:3000
@@ -96,12 +100,58 @@ class AppConfig {
   /// Where Apple posts back to during the Android web flow. Must match the
   /// Return URL registered against the Services ID.
   static String? get appleRedirectUri => get('APPLE_REDIRECT_URI');
+
+  /// Step 19C.10's rollout switch: whether Motion Lab entry points
+  /// (ExploreTab, PlayerDashboardScreen) should ALSO consult the backend's
+  /// GET /eligibility before navigating, on top of their existing local
+  /// cooldown check (which always runs regardless of this flag).
+  ///
+  /// Defaults to false — this is the production-safe default, and
+  /// deliberately so: ENABLE_MOTION_LAB_API is unset in production today,
+  /// so a server eligibility call would always 404 there. If this flag
+  /// defaulted to on, every Motion Lab entry point would start failing
+  /// closed for every current production user the moment this ships,
+  /// which is exactly the "silently switch existing users to a new access
+  /// policy" outcome Step 19C.10 was told to avoid. Set
+  /// MOTION_LAB_SERVER_ELIGIBILITY=true in assets/config.json/.env only on
+  /// a build pointed at a backend where ENABLE_MOTION_LAB_API is ALSO
+  /// actually enabled (i.e. staging) — turning this on against a backend
+  /// that doesn't have the route enabled would make every entry point fail
+  /// closed there too, which is the correct, intended behaviour for that
+  /// specific misconfiguration, not a bug.
+  static bool get motionLabServerEligibilityEnabled => get('MOTION_LAB_SERVER_ELIGIBILITY') == 'true';
+
+  /// Test seam only — lets a test flip a config value (e.g. the rollout
+  /// flag above) without needing a real assets/config.json. Never called
+  /// from production code.
+  @visibleForTesting
+  static void debugSet(String key, String? value) {
+    if (value == null) {
+      _config.remove(key);
+    } else {
+      _config[key] = value;
+    }
+  }
 }
 
 class ApiService {
   /// Call at app startup to load runtime config from `assets/config.json`.
   static Future<void> loadConfig() => _ConfigLoader.load();
-  static const _tokenKey = 'sc_token';
+
+  /// Step 20A, Phase 4 — read-only view of the backend host this build is
+  /// actually pointed at, resolved from `assets/config.json`/`.env` the same
+  /// way every API call itself resolves it. Exists so a staging build can
+  /// have this printed at startup (see main.dart) for the same reason
+  /// server.js now logs its own active database name (Step 19C.14) — the
+  /// only way to actually VERIFY which backend a build is talking to, since
+  /// staging/production are separated purely by this bundled config value,
+  /// not by any code path or distinct app identity.
+  static String get baseUrl => _baseUrl;
+
+  /// Step 19C.10's rollout switch — see [AppConfig.motionLabServerEligibilityEnabled]
+  /// for the full rationale. Re-exposed here since every Motion Lab entry
+  /// point already imports ApiService for everything else.
+  static bool get motionLabServerEligibilityEnabled => AppConfig.motionLabServerEligibilityEnabled;
   static const _userKey  = 'sc_user';
   static const _requestTimeout = Duration(seconds: 15);
   // Bulk history fetches (e.g. "All time" export) can legitimately take
@@ -188,16 +238,19 @@ class ApiService {
   }
 
   // ── Token storage ──────────────────────────────────────────────────────
+  // The session token lives in platform-secure storage (iOS Keychain /
+  // Android Keystore-backed), not SharedPreferences — see
+  // services/secure_token_store.dart, which also handles the one-time,
+  // verified migration away from this app's previous plaintext copy (the
+  // same 'sc_token' SharedPreferences key this class used to read/write
+  // directly). _userKey below is unaffected: cached name/email/role/photo
+  // are already shown throughout the UI on every screen and are not
+  // secrets the way the token or a password is, so they stay in ordinary
+  // SharedPreferences.
 
-  static Future<void> saveToken(String token) async {
-    final prefs = await SharedPreferences.getInstance();
-    await prefs.setString(_tokenKey, token);
-  }
+  static Future<void> saveToken(String token) => SecureTokenStore.saveToken(token);
 
-  static Future<String?> getToken() async {
-    final prefs = await SharedPreferences.getInstance();
-    return prefs.getString(_tokenKey);
-  }
+  static Future<String?> getToken() => SecureTokenStore.getToken();
 
   static Future<void> saveUser(ApiUser user) async {
     final prefs = await SharedPreferences.getInstance();
@@ -215,8 +268,8 @@ class ApiService {
   }
 
   static Future<void> clearSession() async {
+    await SecureTokenStore.deleteToken();
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_tokenKey);
     await prefs.remove(_userKey);
   }
 
@@ -456,6 +509,168 @@ class ApiService {
     return list.cast<Map<String, dynamic>>();
   }
 
+  // ── Motion Lab (Step 19C.4A) ─────────────────────────────────────────────
+  // Client for the server-side Motion Lab eligibility/cooldown API built in
+  // Step 19C.3. That backend work is implemented and tested but NOT yet
+  // enabled on the live server (ENABLE_MOTION_LAB_API is unset there), and
+  // nothing below is called from any screen yet — this is the API client
+  // only, per Step 19C.4A's scope. Every method throws [MotionLabApiException]
+  // on anything other than success, including when the backend is
+  // unreachable or the route doesn't exist yet (404): a failed or missing
+  // response is never treated as permission to proceed, it is always
+  // surfaced as an error for the caller to handle explicitly.
+
+  /// GET /api/motion-lab/eligibility?tool=... — whether the signed-in
+  /// athlete may submit a new assessment for [tool] right now.
+  static Future<MotionLabEligibility> fetchMotionLabEligibility(MotionLabTool tool) {
+    return _motionLab(
+      () async => http.get(
+        Uri.parse('$_baseUrl/motion-lab/eligibility')
+            .replace(queryParameters: {'tool': tool.apiValue}),
+        headers: await _authHeaders(),
+      ),
+      (res) => MotionLabEligibility.fromJson(_body(res)),
+    );
+  }
+
+  /// POST /api/motion-lab/assessments — submit a completed assessment.
+  /// [idempotencyKey] must be stable across retries of the SAME attempt (so
+  /// an offline-queued or timed-out submission can be resent safely without
+  /// risking a duplicate or losing the athlete's cooldown slot to an
+  /// unrelated network error) and must be a NEW value for each distinct
+  /// attempt. Returns 200 (existing record) on an exact idempotent retry, or
+  /// 201 (new record) — both are returned the same way, since from the
+  /// caller's point of view the assessment is saved either way.
+  static Future<MotionLabAssessment> createMotionLabAssessment({
+    required MotionLabTool tool,
+    required DateTime assessedAt,
+    required MotionLabResults results,
+    required String idempotencyKey,
+  }) {
+    return _motionLab(
+      () async => http.post(
+        Uri.parse('$_baseUrl/motion-lab/assessments'),
+        headers: await _authHeaders(),
+        body: jsonEncode({
+          'tool': tool.apiValue,
+          // The server never trusts this for eligibility/cooldown math (it
+          // always uses its own clock) — sent only as the recorded capture
+          // time.
+          'assessedAt': assessedAt.toIso8601String(),
+          'idempotencyKey': idempotencyKey,
+          'results': results.toJson(),
+        }),
+      ),
+      (res) => MotionLabAssessment.fromJson(_body(res)),
+      successCodes: const {200, 201},
+    );
+  }
+
+  /// GET /api/motion-lab/assessments — the athlete's own saved assessment
+  /// history, newest first. [tool] filters to one tool; omitted, all tools
+  /// are returned. The endpoint has no pagination envelope (no total
+  /// count) — see [MotionLabHistoryPage.hasMore] for what that means here.
+  static Future<MotionLabHistoryPage> fetchMotionLabHistory({
+    MotionLabTool? tool,
+    int limit = 50,
+    int skip = 0,
+  }) {
+    final params = <String, String>{
+      'limit': '$limit',
+      'skip': '$skip',
+      if (tool != null) 'tool': tool.apiValue,
+    };
+    return _motionLab(
+      () async => http.get(
+        Uri.parse('$_baseUrl/motion-lab/assessments').replace(queryParameters: params),
+        headers: await _authHeaders(),
+      ),
+      (res) {
+        final decoded = jsonDecode(res.body);
+        if (decoded is! List) {
+          throw const MotionLabParseException('Malformed history response: expected a list');
+        }
+        final items = decoded
+            .map((e) => MotionLabAssessment.fromJson(e as Map<String, dynamic>))
+            .toList(growable: false);
+        return MotionLabHistoryPage(items: items, limit: limit, skip: skip);
+      },
+      timeout: _bulkRequestTimeout,
+    );
+  }
+
+  /// Shared request/response handling for every Motion Lab call: runs
+  /// [request], classifies anything other than a code in [successCodes] (or
+  /// a network failure) into a typed [MotionLabApiException], and converts
+  /// a malformed *successful* response (e.g. an unrecognised tool or
+  /// reason code) into one too, rather than letting a raw parse exception
+  /// escape to the caller.
+  static Future<T> _motionLab<T>(
+    Future<http.Response> Function() request,
+    T Function(http.Response) onSuccess, {
+    Set<int> successCodes = const {200},
+    Duration? timeout,
+  }) async {
+    http.Response res;
+    try {
+      res = await _send(request(), timeout: timeout);
+    } catch (e) {
+      throw MotionLabApiException(
+        kind: MotionLabErrorKind.network,
+        message: 'Could not reach the server. Check your connection and try again.',
+      );
+    }
+    if (!successCodes.contains(res.statusCode)) {
+      throw _motionLabError(res);
+    }
+    try {
+      return onSuccess(res);
+    } catch (e) {
+      if (e is MotionLabApiException) rethrow;
+      throw MotionLabApiException(
+        kind: MotionLabErrorKind.serverError,
+        message: 'Received an unexpected response from the server.',
+        statusCode: res.statusCode,
+      );
+    }
+  }
+
+  static MotionLabApiException _motionLabError(http.Response res) {
+    Map<String, dynamic> body = const {};
+    String? fallbackMessage;
+    try {
+      body = _body(res);
+    } catch (e) {
+      // _body() itself throws a friendly Exception for a 404/HTML/5xx
+      // response (e.g. the route not being deployed yet) — reuse its
+      // message rather than a generic one.
+      fallbackMessage = e.toString().replaceFirst('Exception: ', '');
+    }
+    final reasonCode = body['reasonCode'] as String?;
+    final message = (body['error'] as String?) ?? fallbackMessage ??
+        'Unexpected response from the server (${res.statusCode}).';
+    final nextAvailableAtRaw = body['nextAvailableAt'];
+    final nextAvailableAt =
+        nextAvailableAtRaw is String ? DateTime.tryParse(nextAvailableAtRaw) : null;
+    final kind = switch (res.statusCode) {
+      401 => MotionLabErrorKind.unauthenticated,
+      403 => reasonCode == 'COOLDOWN_ACTIVE'
+          ? MotionLabErrorKind.cooldownActive
+          : MotionLabErrorKind.forbidden,
+      400 || 413 => MotionLabErrorKind.invalidRequest,
+      409 => MotionLabErrorKind.conflict,
+      404 => MotionLabErrorKind.notFound,
+      _ => MotionLabErrorKind.serverError,
+    };
+    return MotionLabApiException(
+      kind: kind,
+      message: message,
+      reasonCode: reasonCode,
+      statusCode: res.statusCode,
+      nextAvailableAt: nextAvailableAt,
+    );
+  }
+
   // ── Account management ──────────────────────────────────────────────────
 
   /// PATCH /api/auth/me — update own profile; refreshes the cached user.
@@ -476,6 +691,11 @@ class ApiService {
   }
 
   /// POST /api/auth/change-password
+  /// Step 19C.11: the backend now invalidates every OTHER already-issued
+  /// token for this account on a password change (so a stolen/old token
+  /// elsewhere stops working immediately), and returns a fresh token for
+  /// THIS session so this device isn't also signed out right after a
+  /// successful change. Saved here the same way sign-in already does.
   static Future<void> changePassword({
     required String currentPassword,
     required String newPassword,
@@ -487,6 +707,8 @@ class ApiService {
     ));
     if (res.statusCode != 200)
       throw Exception(_body(res)['error'] ?? 'Failed to change password');
+    final newToken = _body(res)['token'] as String?;
+    if (newToken != null) await saveToken(newToken);
   }
 
   /// DELETE /api/auth/me/data — erase recorded training data, keep the account

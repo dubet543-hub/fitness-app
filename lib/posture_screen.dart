@@ -8,6 +8,8 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 import 'package:image/image.dart' as imglib;
 
 import 'services/local_log_store.dart';
+import 'services/motion_lab_sync.dart';
+import 'models/motion_lab_models.dart';
 import 'core/theme.dart';
 import 'widgets/common_widgets.dart';
 import 'services/entitlements.dart';
@@ -27,6 +29,62 @@ class PostureGuideScreen extends StatefulWidget {
 
 class _PostureGuideScreenState extends State<PostureGuideScreen> {
   PostureMode _mode = PostureMode.frontal;
+
+  // Surfaces any posture results saved on a previous visit (this session or
+  // a prior app run) that never got confirmed by the server — e.g. the user
+  // backed out before _uploadToServer finished, or the app was closed while
+  // offline. Checked once per visit to this screen; never an automatic
+  // background retry loop — the athlete taps "Retry" to act on it.
+  List<Map<String, dynamic>> _pendingEntries = [];
+  bool _retryingAll = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadPending();
+  }
+
+  Future<void> _loadPending() async {
+    final pending = await LocalLogStore.unsyncedPostureEntries();
+    if (mounted) setState(() => _pendingEntries = pending);
+  }
+
+  Future<void> _retryAllPending() async {
+    if (_retryingAll || _pendingEntries.isEmpty) return;
+    setState(() => _retryingAll = true);
+    for (final entry in List.of(_pendingEntries)) {
+      final key = entry['idempotencyKey'];
+      final date = entry['date'];
+      final mode = entry['mode'];
+      final rawResults = entry['results'];
+      if (key is! String || date is! String || mode is! String || rawResults is! List) continue;
+      final assessedAt = DateTime.tryParse(date);
+      if (assessedAt == null) continue;
+      try {
+        await MotionLabSyncService.uploadPosture(
+          idempotencyKey: key,
+          assessedAt: assessedAt,
+          results: PostureResults(
+            mode: mode,
+            results: rawResults
+                .cast<Map<String, dynamic>>()
+                .map((r) => PostureResultItem(
+                      label: r['label'] as String,
+                      value: r['value'] as String,
+                      detail: r['detail'] as String,
+                    ))
+                .toList(),
+          ),
+        );
+      } catch (_) {
+        // Best-effort — a still-unreachable backend leaves this entry
+        // 'pending' for the next retry; _loadPending() below reflects
+        // whatever state each entry actually ended up in.
+      }
+    }
+    await _loadPending();
+    if (mounted) setState(() => _retryingAll = false);
+  }
 
   static const List<_GuideItem> _frontalInstructions = [
     _GuideItem(
@@ -146,6 +204,8 @@ class _PostureGuideScreenState extends State<PostureGuideScreen> {
             ),
           ),
 
+          if (_pendingEntries.isNotEmpty) _buildPendingSyncBanner(),
+
           // Instructions list
           Expanded(
             child: ListView(
@@ -205,6 +265,51 @@ class _PostureGuideScreenState extends State<PostureGuideScreen> {
       ),
     );
   }
+
+  /// Minimal status row for assessments saved on this device but never
+  /// confirmed by the server — same visual language as the result screen's
+  /// own sync row (kWarn icon, kTextSecondary caption, kAccent tap target).
+  Widget _buildPendingSyncBanner() {
+    final count = _pendingEntries.length;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(kGutter, 10, kGutter, 0),
+      child: DecoratedBox(
+        decoration: BoxDecoration(
+          color: kCard,
+          borderRadius: BorderRadius.circular(kRadius),
+          border: Border.all(color: kBorder, width: 0.6),
+        ),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+          child: Row(
+            children: [
+              const Icon(Icons.cloud_off_rounded, size: 16, color: kWarn),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  count == 1
+                      ? '1 previous result not yet synced'
+                      : '$count previous results not yet synced',
+                  style: const TextStyle(color: kTextSecondary, fontSize: 13),
+                ),
+              ),
+              if (_retryingAll)
+                const SizedBox(
+                  width: 14, height: 14,
+                  child: CircularProgressIndicator(strokeWidth: 2, color: kTextSecondary),
+                )
+              else
+                GestureDetector(
+                  onTap: _retryAllPending,
+                  child: const Text('Retry',
+                      style: TextStyle(color: kAccent, fontSize: 13, fontWeight: FontWeight.w600)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
 
 class _ModeCard extends StatelessWidget {
@@ -229,11 +334,11 @@ class _ModeCard extends StatelessWidget {
         button: true,
         selected: selected,
         child: Material(
-          color: kCard,
+          color: selected ? kCardAlt : kCard,
           shape: RoundedRectangleBorder(
             borderRadius: BorderRadius.circular(kRadiusSm),
             side: BorderSide(
-              color: selected ? kTextPrimary : kBorder,
+              color: selected ? kAccent : kBorder,
               width: selected ? 1 : 0.6,
             ),
           ),
@@ -244,11 +349,18 @@ class _ModeCard extends StatelessWidget {
               padding: const EdgeInsets.fromLTRB(12, 14, 12, 14),
               child: Column(
                 children: [
-                  Icon(
-                    icon,
-                    color: selected ? kTextPrimary : kTextSecondary,
-                    size: 24,
-                  ),
+                  Stack(clipBehavior: Clip.none, children: [
+                    Icon(
+                      icon,
+                      color: selected ? kAccent : kTextSecondary,
+                      size: 24,
+                    ),
+                    if (selected)
+                      const Positioned(
+                        right: -6, top: -6,
+                        child: Icon(Icons.check_circle_rounded, color: kAccent, size: 15),
+                      ),
+                  ]),
                   const SizedBox(height: 8),
                   Text(
                     title,
@@ -332,7 +444,7 @@ class PostureScreen extends StatefulWidget {
   State<PostureScreen> createState() => _PostureScreenState();
 }
 
-class _PostureScreenState extends State<PostureScreen> {
+class _PostureScreenState extends State<PostureScreen> with WidgetsBindingObserver {
   CameraController? controller;
   Future<void>? _initializeControllerFuture;
   String? errorMessage;
@@ -350,8 +462,30 @@ class _PostureScreenState extends State<PostureScreen> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _startWithConsent();
   }
+
+  // Step 19C.14 Phase 5 — the OS can suspend/reclaim the native camera
+  // session while this screen is backgrounded (phone call, notification,
+  // app switch), leaving the Dart-side CameraController believing it's
+  // still active. Without this, resuming can throw a CameraException or
+  // show a frozen/black preview. Dispose on pause, reinitialize on resume.
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final cam = controller;
+    if (cam == null) return;
+    if (state == AppLifecycleState.inactive || state == AppLifecycleState.paused) {
+      final desc = cam.description;
+      controller = null;
+      cam.dispose();
+      _lastCameraDescription = desc;
+    } else if (state == AppLifecycleState.resumed && controller == null && _lastCameraDescription != null) {
+      _initCamera(camera: _lastCameraDescription);
+    }
+  }
+
+  CameraDescription? _lastCameraDescription;
 
   Future<void> _startWithConsent() async {
     if (!await LocalLogStore.cameraConsent()) {
@@ -474,6 +608,7 @@ class _PostureScreenState extends State<PostureScreen> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     controller?.dispose();
     super.dispose();
   }
@@ -693,6 +828,16 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
   ui.Image? decodedImage;
   String? _displayImagePath;
   bool _saved = false;
+  DateTime? _assessedAt;
+
+  // Backend sync state for this one completed assessment — independent of
+  // _saved, which only means "written to local history". See
+  // services/motion_lab_sync.dart.
+  String? _idempotencyKey;
+  bool _uploading = false;
+  MotionLabUploadOutcome? _uploadOutcome;
+  String? _uploadMessage;
+  DateTime? _uploadNextAvailableAt;
 
   @override
   void initState() {
@@ -730,11 +875,16 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
 
       if (!mounted) return;
 
+      // Captured once so the on-screen summary and the saved history entry
+      // always agree on exactly when this assessment happened.
+      final now = DateTime.now();
+
       setState(() {
         decodedImage = decoded;
         _displayImagePath = path;
         poses = detected;
         isLoading = false;
+        _assessedAt = now;
 
         if (detected.isEmpty) {
           results = [
@@ -753,21 +903,42 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
       });
 
       // Save the measurements to local history — mirrors how body
-      // composition results are persisted immediately after analysis.
+      // composition results are persisted immediately after analysis. The
+      // idempotency key is generated and persisted here, BEFORE any
+      // network attempt, so a retry (whether tapped immediately after a
+      // failure or on returning to Posture Analysis after an app restart)
+      // always reuses this exact key rather than minting a new one.
       if (detected.isNotEmpty) {
+        final mode = widget.mode == PostureMode.frontal ? 'frontal' : 'sagittal';
+        final resultMaps = results
+            .map((r) => {'label': r.label, 'value': r.value, 'detail': r.detail})
+            .toList();
+        final idempotencyKey = MotionLabSyncService.newIdempotencyKey();
         await LocalLogStore.addPostureEntry({
-          'date': DateTime.now().toIso8601String(),
-          'mode': widget.mode == PostureMode.frontal ? 'frontal' : 'sagittal',
-          'results': results
-              .map((r) => {'label': r.label, 'value': r.value, 'detail': r.detail})
-              .toList(),
+          'date': now.toIso8601String(),
+          'mode': mode,
+          'results': resultMaps,
+          'idempotencyKey': idempotencyKey,
+          'syncStatus': 'pending',
         });
-        if (mounted) setState(() => _saved = true);
+        if (mounted) {
+          setState(() {
+            _saved = true;
+            _idempotencyKey = idempotencyKey;
+          });
+        }
+        await _uploadToServer(
+          idempotencyKey: idempotencyKey,
+          assessedAt: now,
+          mode: mode,
+          resultMaps: resultMaps,
+        );
       }
     } catch (e) {
       if (!mounted) return;
       setState(() {
         isLoading = false;
+        _assessedAt = DateTime.now();
         results = [
           PostureResult(
             label: "Detection Error",
@@ -778,6 +949,52 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
         ];
       });
     }
+  }
+
+  /// Uploads this one completed assessment to the backend, reusing
+  /// [idempotencyKey] exactly as generated at save time — never a fresh key
+  /// per attempt. Never throws: every outcome, including an unreachable
+  /// backend, updates [_uploadOutcome] for the status row to display rather
+  /// than surfacing as an error dialog — the result is already safe on this
+  /// device either way (see [_saved]).
+  Future<void> _uploadToServer({
+    required String idempotencyKey,
+    required DateTime assessedAt,
+    required String mode,
+    required List<Map<String, String>> resultMaps,
+  }) async {
+    if (mounted) setState(() => _uploading = true);
+    final result = await MotionLabSyncService.uploadPosture(
+      idempotencyKey: idempotencyKey,
+      assessedAt: assessedAt,
+      results: PostureResults(
+        mode: mode,
+        results: resultMaps
+            .map((m) => PostureResultItem(label: m['label']!, value: m['value']!, detail: m['detail']!))
+            .toList(),
+      ),
+    );
+    if (!mounted) return;
+    setState(() {
+      _uploading = false;
+      _uploadOutcome = result.outcome;
+      _uploadMessage = result.message;
+      _uploadNextAvailableAt = result.nextAvailableAt;
+    });
+  }
+
+  /// Manual retry only — never called automatically. Reuses the same
+  /// idempotency key and the same already-computed results; nothing is
+  /// re-analyzed or re-measured.
+  Future<void> _retryUpload() async {
+    final key = _idempotencyKey;
+    if (key == null || _uploading) return;
+    await _uploadToServer(
+      idempotencyKey: key,
+      assessedAt: _assessedAt ?? DateTime.now(),
+      mode: widget.mode == PostureMode.frontal ? 'frontal' : 'sagittal',
+      resultMaps: results.map((r) => {'label': r.label, 'value': r.value, 'detail': r.detail}).toList(),
+    );
   }
 
   // ── Helpers ──────────────────────────────────────────────────────────────
@@ -1306,11 +1523,16 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
                     child: Column(
                       mainAxisAlignment: MainAxisAlignment.center,
                       children: [
-                        CircularProgressIndicator(strokeWidth: 2),
+                        CircularProgressIndicator(strokeWidth: 2, color: kAccent),
                         SizedBox(height: 14),
                         Text(
                           "Analyzing posture...",
-                          style: TextStyle(fontSize: 15, color: kTextSecondary),
+                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary),
+                        ),
+                        SizedBox(height: 4),
+                        Text(
+                          "Usually takes a few seconds",
+                          style: TextStyle(fontSize: 13, color: kTextSecondary),
                         ),
                       ],
                     ),
@@ -1319,6 +1541,12 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
                     physics: const BouncingScrollPhysics(),
                     padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
                     children: [
+                      _PostureSummaryHeader(
+                        mode: widget.mode,
+                        assessedAt: _assessedAt,
+                        results: results,
+                      ),
+                      const SizedBox(height: 14),
                       DecoratedBox(
                         decoration: BoxDecoration(
                           color: kCard,
@@ -1341,17 +1569,7 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
                     ],
                   ),
           ),
-          if (_saved)
-            const Padding(
-              padding: EdgeInsets.fromLTRB(kGutter, 4, kGutter, 4),
-              child: Row(
-                children: [
-                  Icon(Icons.check_circle_rounded, size: 16, color: kSuccess),
-                  SizedBox(width: 6),
-                  Text('Saved to history', style: TextStyle(color: kTextSecondary, fontSize: 13)),
-                ],
-              ),
-            ),
+          if (_saved) _buildSyncStatusRow(),
           if (!isLoading)
             const _ConsultBanner(
               specialist: 'Physiotherapist',
@@ -1362,6 +1580,148 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
       ),
     );
   }
+
+  /// The one status row this screen adds for backend sync — reusing the
+  /// exact row this screen already showed for "Saved to history" (same
+  /// icon size, same kTextSecondary caption style) rather than introducing
+  /// a new visual language. No gradients, glows or new surfaces.
+  Widget _buildSyncStatusRow() {
+    late final IconData icon;
+    late final Color iconColor;
+    late final String label;
+    Widget? trailing;
+
+    if (_uploading) {
+      icon = Icons.cloud_upload_outlined;
+      iconColor = kTextSecondary;
+      label = 'Saving to your account…';
+    } else {
+      switch (_uploadOutcome) {
+        case MotionLabUploadOutcome.synced:
+          icon = Icons.check_circle_rounded;
+          iconColor = kSuccess;
+          label = 'Saved to history · Synced';
+        case MotionLabUploadOutcome.pendingRetryable:
+          icon = Icons.cloud_off_rounded;
+          iconColor = kWarn;
+          label = 'Saved on this device · Not yet synced';
+          trailing = GestureDetector(
+            onTap: _retryUpload,
+            child: const Text('Retry',
+                style: TextStyle(color: kAccent, fontSize: 13, fontWeight: FontWeight.w600)),
+          );
+        case MotionLabUploadOutcome.rejected:
+          icon = Icons.info_outline_rounded;
+          iconColor = kWarn;
+          label = 'Saved on this device · ${_rejectionLabel()}';
+        case null:
+          // Upload hasn't started reporting yet (first frame right after
+          // the local save) — same baseline the row always showed before
+          // sync existed.
+          icon = Icons.check_circle_rounded;
+          iconColor = kSuccess;
+          label = 'Saved to history';
+      }
+    }
+
+    final row = Padding(
+      padding: const EdgeInsets.fromLTRB(kGutter, 4, kGutter, 4),
+      child: Row(
+        children: [
+          Icon(icon, size: 16, color: iconColor),
+          const SizedBox(width: 6),
+          Expanded(
+            child: Text(label, style: const TextStyle(color: kTextSecondary, fontSize: 13)),
+          ),
+          if (trailing != null) trailing,
+        ],
+      ),
+    );
+    // The full server-provided message (e.g. the exact reason a network
+    // attempt failed) is available on long-press/tooltip rather than
+    // cluttering this one-line status row.
+    final message = _uploadMessage;
+    return message == null ? row : Tooltip(message: message, child: row);
+  }
+
+  /// A short, safe-to-show explanation for a policy rejection — never the
+  /// raw server error text. Cooldown gets the real date when the server
+  /// provided one; everything else gets a generic, honest fallback.
+  String _rejectionLabel() {
+    final next = _uploadNextAvailableAt;
+    if (next != null) {
+      final days = next.difference(DateTime.now()).inDays;
+      if (days > 0) return 'Available again in $days day${days == 1 ? '' : 's'}';
+      return 'Available again soon';
+    }
+    return 'Not available for your account right now';
+  }
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// Assessment summary: mode, real capture date, measurement count and a
+// severity tally — all tallied straight from the already-computed `results`,
+// nothing new calculated or invented.
+// ─────────────────────────────────────────────────────────────────────────────
+class _PostureSummaryHeader extends StatelessWidget {
+  final PostureMode mode;
+  final DateTime? assessedAt;
+  final List<PostureResult> results;
+  const _PostureSummaryHeader({required this.mode, required this.assessedAt, required this.results});
+
+  static const _months = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+
+  String _fmtDate(DateTime d) =>
+      '${d.day} ${_months[d.month - 1]} ${d.year}';
+
+  @override
+  Widget build(BuildContext context) {
+    final good   = results.where((r) => r.color == kSuccess).length;
+    final watch  = results.where((r) => r.color == kWarn).length;
+    final flagged = results.where((r) => r.color == kDanger).length;
+    final modeLabel = mode == PostureMode.frontal ? 'Frontal' : 'Sagittal';
+    final dateLabel = assessedAt == null ? '' : _fmtDate(assessedAt!);
+
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('POSTURE SUMMARY',
+            style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
+        const SizedBox(height: 4),
+        Text(
+          '$modeLabel analysis${dateLabel.isEmpty ? '' : ' · $dateLabel'} · ${results.length} ${results.length == 1 ? 'measurement' : 'measurements'}',
+          style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kTextPrimary),
+        ),
+        if (good + watch + flagged > 0) ...[
+          const SizedBox(height: 8),
+          Wrap(spacing: 14, runSpacing: 6, children: [
+            if (good > 0) _tally(kSuccess, good, 'normal'),
+            if (watch > 0) _tally(kWarn, watch, 'to monitor'),
+            if (flagged > 0) _tally(kDanger, flagged, 'flagged'),
+          ]),
+        ],
+      ],
+    );
+  }
+
+  Widget _tally(Color color, int count, String label) => Row(mainAxisSize: MainAxisSize.min, children: [
+    Container(width: 7, height: 7, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+    const SizedBox(width: 6),
+    Text('$count $label', style: const TextStyle(fontSize: 12.5, color: kTextSecondary)),
+  ]);
+}
+
+/// Text label alongside each severity dot — shape/text, not colour alone, so
+/// the same information still reads for colour-blind users. Derived purely
+/// from the colour the existing analysis already assigned; no new judgement.
+String? _severityLabel(Color c) {
+  if (c == kSuccess) return 'Normal';
+  if (c == kWarn) return 'Monitor';
+  if (c == kDanger) return 'Flagged';
+  return null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1374,6 +1734,7 @@ class _PostureResultRow extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final r = result;
+    final severity = _severityLabel(r.color);
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 13, 16, 13),
       child: Row(
@@ -1413,6 +1774,13 @@ class _PostureResultRow extends StatelessWidget {
                   r.detail,
                   style: const TextStyle(fontSize: 13, color: kTextSecondary, height: 1.35),
                 ),
+                if (severity != null) ...[
+                  const SizedBox(height: 4),
+                  Text(
+                    severity,
+                    style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w600, color: r.color),
+                  ),
+                ],
               ],
             ),
           ),
@@ -1503,9 +1871,10 @@ class PosePainter extends CustomPainter {
         avgX([PoseLandmarkType.leftHip, PoseLandmarkType.rightHip]);
     if (plumbX == null) return;
 
-    // The plumb line itself: a dashed vertical gravity reference.
+    // The plumb line itself: a dashed vertical gravity reference. Colour
+    // only — same anchor math as before (do not touch the positioning).
     final linePaint = Paint()
-      ..color = Colors.cyanAccent
+      ..color = kAccent
       ..strokeWidth = 3
       ..style = PaintingStyle.stroke;
     const dash = 14.0, gap = 9.0;

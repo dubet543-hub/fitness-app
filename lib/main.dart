@@ -1,3 +1,4 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter/services.dart';
@@ -12,6 +13,15 @@ void main() async {
     await dotenv.load(fileName: '.env');
   } catch (_) {}
   await ApiService.loadConfig();
+  // Step 20A, Phase 4 — debug-only, so this never prints in a release
+  // binary (kDebugMode is a compile-time constant and is stripped out
+  // entirely): makes it possible to actually verify, from the device log,
+  // which backend a staging/debug build is pointed at before trusting any
+  // test result from it.
+  if (kDebugMode) {
+    debugPrint('✓ API base URL: ${ApiService.baseUrl}');
+    debugPrint('✓ Motion Lab server eligibility: ${ApiService.motionLabServerEligibilityEnabled}');
+  }
   runApp(const FitnessApp());
 
   // Android permission dialogs require a resumed Activity. Calling the

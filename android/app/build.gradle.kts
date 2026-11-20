@@ -6,13 +6,34 @@ plugins {
     id("com.android.application")
     id("kotlin-android")
     id("dev.flutter.flutter-gradle-plugin")
-    id("com.google.gms.google-services")
 }
 
 val keystorePropertiesFile = rootProject.file("key.properties")
 val keystoreProperties = Properties()
 if (keystorePropertiesFile.exists()) {
     keystoreProperties.load(FileInputStream(keystorePropertiesFile))
+}
+
+// Step 20B, Phase 4 — staging build isolation. Reads a Gradle project
+// property, which Gradle automatically exposes from an
+// ORG_GRADLE_PROJECT_<name> environment variable (a standard Gradle
+// mechanism, no custom Flutter plumbing). Deliberately NOT a product
+// flavor: defining any Android product flavor forces every single
+// `flutter build`/`flutter run` invocation to pass `--flavor`, which would
+// break every existing build command in this repo and any CI using it.
+// Empty when unset, so the default `flutter build apk`/`flutter run`
+// behaves exactly as before — verified empirically.
+val solidcoreStagingSuffix: String = (project.findProperty("solidcoreStagingSuffix") as String?) ?: ""
+
+// google-services.json only has a registered client for the production
+// applicationId (com.solidcore.ams) — applying this plugin against a
+// staging-suffixed id fails the build outright ("No matching client
+// found…"), found empirically while verifying this very mechanism.
+// Skipped entirely for a staging build: Google Sign-In just isn't
+// available there, which is fine, since staging pilot testers always have
+// email/password or OTP sign-in regardless (STAGING.md §2/§4).
+if (solidcoreStagingSuffix.isEmpty()) {
+    apply(plugin = "com.google.gms.google-services")
 }
 
 android {
@@ -31,7 +52,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.solidcore.ams"
+        applicationId = "com.solidcore.ams$solidcoreStagingSuffix"
         minSdk = flutter.minSdkVersion
         targetSdk = flutter.targetSdkVersion
         versionCode = flutter.versionCode

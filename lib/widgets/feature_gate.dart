@@ -36,6 +36,63 @@ class FeatureGate {
   }
 }
 
+/// Shared "tool locked" sheet for the Motion Lab 14-day cooldown — shown by
+/// both explore_tab.dart's own tiles and PlayerDashboardScreen's "Run"
+/// buttons, so a direct dashboard shortcut shows the exact same message
+/// and enforces the exact same local check as the tab it was duplicated
+/// from, rather than silently skipping it (see player_dashboard_screen.dart's
+/// _runThen for why this needed extracting out).
+void showMotionLabCooldownSheet(BuildContext context, DateTime nextAvailable) {
+  final daysLeft = nextAvailable.difference(DateTime.now()).inDays + 1;
+  showModalBottomSheet<void>(
+    context: context,
+    builder: (ctx) => SafeArea(
+      top: false,
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(kGutter, 10, kGutter, 16),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Center(
+              child: Container(
+                width: 36,
+                height: 4,
+                decoration: BoxDecoration(color: kBorderBright, borderRadius: BorderRadius.circular(2)),
+              ),
+            ),
+            const SizedBox(height: 20),
+            const Icon(Icons.lock_clock_outlined, color: kTextSecondary, size: 28),
+            const SizedBox(height: 12),
+            Semantics(
+              header: true,
+              child: const Text(
+                'Tool locked',
+                style: TextStyle(color: kTextPrimary, fontSize: 20, fontWeight: FontWeight.w700, letterSpacing: -0.3),
+              ),
+            ),
+            const SizedBox(height: 8),
+            Text(
+              'This check runs once every 14 days, so results reflect a real change '
+              'rather than day-to-day noise. It opens again in $daysLeft '
+              '${daysLeft == 1 ? 'day' : 'days'}.',
+              style: const TextStyle(color: kTextSecondary, fontSize: 15, height: 1.45),
+            ),
+            const SizedBox(height: 24),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton(
+                onPressed: () => Navigator.of(ctx).pop(),
+                child: const Text('Got it'),
+              ),
+            ),
+          ],
+        ),
+      ),
+    ),
+  );
+}
+
 /// Human name for a feature key (server-provided vocabulary, with fallback).
 String featureDisplayName(String feature) {
   final names = EntitlementsService.current?.featureNames ?? const {};

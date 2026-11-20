@@ -13,6 +13,18 @@ const { computeEntitlements, ALL_FEATURES } = require('./utils/entitlements');
 const DAY = 86400000;
 const NOW = new Date('2026-07-24T12:00:00Z');
 const days = (n) => new Date(NOW.getTime() + n * DAY);
+// Step 20C.8 — the pure computeEntitlements() tests above pass `NOW`
+// explicitly (via `ent()`), so `days()` relative to that fixed anchor is
+// correct for them regardless of when this file actually runs. But
+// requireFeature()/entitlementsFor() — used by every test below this
+// point — always evaluates against the REAL wall clock (no `now` override
+// reaches it), so fixture dates for THOSE tests must stay relative to the
+// actual run time, not this fixed historical anchor, or they silently
+// drift into the past as real time passes (which is exactly what made
+// "trial passes any feature gate" / "any-of gate passes on base plan"
+// fail once enough real time had elapsed since this file was written —
+// not an entitlements defect; see the Step 20C.8 report).
+const realDays = (n) => new Date(Date.now() + n * DAY);
 
 const PLANS = [
   { key: 'athlete_optimisation', name: 'Athlete Optimisation', priceInr: 20000, durationDays: 365,
@@ -178,11 +190,11 @@ async function runMiddleware(mw, user) {
   console.log('requireFeature middleware:');
   const athlete = { _id: 'u1', role: 'athlete' };
 
-  state.sub = new FakeSub({ user: 'u1', status: 'trial', trialEndsAt: days(5) });
+  state.sub = new FakeSub({ user: 'u1', status: 'trial', trialEndsAt: realDays(5) });
   let r = await runMiddleware(requireFeature('bowling'), athlete);
   check('trial passes any feature gate', () => assert.ok(r.nexted));
 
-  state.sub = new FakeSub({ user: 'u1', status: 'active', plan: 'athlete_optimisation', expiresAt: days(50) });
+  state.sub = new FakeSub({ user: 'u1', status: 'active', plan: 'athlete_optimisation', expiresAt: realDays(50) });
   r = await runMiddleware(requireFeature('posture'), athlete);
   check('base plan blocked from Bio-Lab feature with SUBSCRIPTION_REQUIRED', () => {
     assert.equal(r.status, 403);
@@ -191,7 +203,23 @@ async function runMiddleware(mw, user) {
   r = await runMiddleware(requireFeature('workload_monitoring', 'recovery'), athlete);
   check('any-of gate passes on base plan', () => assert.ok(r.nexted));
 
-  state.sub = new FakeSub({ user: 'u1', status: 'suspended', plan: 'solidcore_bio_lab', expiresAt: days(50) });
+  // Step 20C.8 regression guard: requireFeature() always calls
+  // entitlementsFor() with NO `now` override, so it evaluates against the
+  // real wall clock, unlike the pure computeEntitlements() tests above
+  // (which pass a fixed NOW explicitly). A fixture dated relative to a
+  // fixed historical anchor — as every test in this middleware section
+  // used to be, via the same `days()` helper the pure tests use — passes
+  // today and silently starts failing once enough real time elapses, with
+  // no code change at all. This failure mode is deliberately reproduced
+  // here with an impossible date to prove entitlementsFor's real-time
+  // check is what's actually gating access, not a coincidence of when the
+  // test happens to run.
+  state.sub = new FakeSub({ user: 'u1', status: 'trial', trialEndsAt: new Date('2000-01-01') });
+  r = await runMiddleware(requireFeature('bowling'), athlete);
+  check('a trial whose trialEndsAt is unambiguously in the past is correctly denied (proves real-time evaluation, not a stale fixture)',
+    () => assert.equal(r.status, 403));
+
+  state.sub = new FakeSub({ user: 'u1', status: 'suspended', plan: 'solidcore_bio_lab', expiresAt: realDays(50) });
   r = await runMiddleware(requireFeature('recovery'), athlete);
   check('suspended athlete is blocked everywhere', () => assert.equal(r.status, 403));
 
@@ -214,7 +242,7 @@ async function runMiddleware(mw, user) {
     return { status: res.status, body: await res.json() };
   };
 
-  state.sub = new FakeSub({ user: 'u1', status: 'trial', trialEndsAt: days(3) });
+  state.sub = new FakeSub({ user: 'u1', status: 'trial', trialEndsAt: realDays(3) });
   state.audits = [];
 
   r = await act({ action: 'assign', plan: 'solidcore_bio_lab', note: 'paid ₹25,000' });
@@ -324,7 +352,7 @@ async function runMiddleware(mw, user) {
     return { status: res.status, body: await res.json() };
   };
 
-  state.sub = new FakeSub({ user: 'u1', status: 'trial', trialEndsAt: days(20) });
+  state.sub = new FakeSub({ user: 'u1', status: 'trial', trialEndsAt: realDays(20) });
   r = await call('/order', { plan: 'solidcore_bio_lab' });
   check('mid-trial purchase: order created with key + paise amount', () => {
     assert.equal(r.status, 200);

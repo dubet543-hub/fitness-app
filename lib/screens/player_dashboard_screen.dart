@@ -4,6 +4,9 @@ import '../posture_screen.dart';
 import '../running_analysis_screen.dart';
 import '../bowling_analysis_screen.dart';
 import '../services/local_log_store.dart';
+import '../services/motion_lab_history.dart';
+import '../services/motion_lab_eligibility_controller.dart';
+import '../models/motion_lab_models.dart';
 import 'body_composition_screen.dart';
 import '../services/entitlements.dart';
 import '../widgets/feature_gate.dart';
@@ -33,6 +36,9 @@ class _PDS extends State<PlayerDashboardScreen> with SingleTickerProviderStateMi
   List<Map<String, dynamic>> _postureHistory = [];
   List<Map<String, dynamic>> _runningHistory = [];
   List<Map<String, dynamic>> _bowlingHistory = [];
+  // Which tool (if any) currently has an eligibility check in flight — see
+  // _runThen. Guards against a second tap firing a duplicate check.
+  String? _checkingFeature;
 
   @override
   void initState() {
@@ -50,10 +56,15 @@ class _PDS extends State<PlayerDashboardScreen> with SingleTickerProviderStateMi
     try {
       // A hung Future (as opposed to one that throws) would otherwise spin
       // this screen forever with no way out — bound it like the API calls.
+      // Each call merges local (including still-pending/rejected) history
+      // with the server's confirmed records for that tool — see
+      // MotionLabHistoryService. The merge itself never throws, so this
+      // timeout exists only as a last-resort guard, not the normal path
+      // for an unreachable backend (that's already handled inside it).
       final results = await Future.wait([
-        LocalLogStore.postureHistory(),
-        LocalLogStore.runningHistory(),
-        LocalLogStore.bowlingHistory(),
+        MotionLabHistoryService.merged(tool: MotionLabTool.posture, localHistory: LocalLogStore.postureHistory),
+        MotionLabHistoryService.merged(tool: MotionLabTool.running, localHistory: LocalLogStore.runningHistory),
+        MotionLabHistoryService.merged(tool: MotionLabTool.bowling, localHistory: LocalLogStore.bowlingHistory),
       ]).timeout(const Duration(seconds: 6));
       if (!mounted) return;
       setState(() {
@@ -73,11 +84,57 @@ class _PDS extends State<PlayerDashboardScreen> with SingleTickerProviderStateMi
 
   /// Opens an analysis screen, then reloads history so a fresh result
   /// replaces the empty state or the previous one as soon as we're back.
+  ///
+  /// Checks the same local 14-day cooldown explore_tab.dart's own tiles
+  /// already enforce, and (Step 19C.10) also consults the backend's
+  /// GET /eligibility when the rollout flag is on — see
+  /// MotionLabEligibilityController and
+  /// ApiService.motionLabServerEligibilityEnabled. A server denial is
+  /// never overridden by this screen's own local "unlocked" read. This is
+  /// still a UI/navigation convenience either way: the real enforcement is
+  /// server-side, at POST /api/motion-lab/assessments, which a modified
+  /// client could still reach directly — the backend, not this check, is
+  /// what actually refuses an ineligible submission.
   Future<void> _runThen(String feature, Widget Function() builder) async {
+    if (_checkingFeature != null) return; // a check is already in flight — ignore the repeat tap
+    final tool = MotionLabToolApi.fromApiValue(feature);
+    if (tool == null) return;
+
+    setState(() => _checkingFeature = feature);
+    final result = await MotionLabEligibilityController.check(
+      tool: tool,
+      isLocalLocked: () async {
+        final next = await _nextAvailableFor(feature);
+        return next != null && DateTime.now().isBefore(next);
+      },
+      localNextAvailable: () => _nextAvailableFor(feature),
+    );
+    if (!mounted) return;
+    setState(() => _checkingFeature = null);
+
+    if (!result.allowed) {
+      if (result.decision == MotionLabGateDecision.localCooldown ||
+          result.reasonCode == MotionLabReasonCode.cooldownActive) {
+        final next = result.nextAvailableAt ?? await _nextAvailableFor(feature);
+        if (mounted && next != null) showMotionLabCooldownSheet(context, next);
+      } else if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(MotionLabEligibilityController.messageFor(result))),
+        );
+      }
+      return;
+    }
     // Gated: locked features show the upgrade sheet instead of the tool.
     await FeatureGate.push(context, feature, builder);
     await _loadHistory();
   }
+
+  static Future<DateTime?> _nextAvailableFor(String feature) => switch (feature) {
+        FeatureKeys.posture => LocalLogStore.postureNextAvailable(),
+        FeatureKeys.running => LocalLogStore.runningNextAvailable(),
+        FeatureKeys.bowling => LocalLogStore.bowlingNextAvailable(),
+        _ => Future.value(null),
+      };
 
   @override
   void dispose() {
@@ -288,6 +345,11 @@ class _MotionLabResult extends StatelessWidget {
   final List<(String, String)> metrics;
   final String runLabel;
   final VoidCallback onRun;
+  /// 'synced' | 'pending' | 'rejected' | null (predates sync tracking, or a
+  /// legacy-shaped entry with no idempotency key at all — shown the same
+  /// as a plain saved result, same as before this existed).
+  final String? syncStatus;
+  final String? rejectReason;
 
   const _MotionLabResult({
     required this.title,
@@ -295,6 +357,8 @@ class _MotionLabResult extends StatelessWidget {
     required this.metrics,
     required this.runLabel,
     required this.onRun,
+    this.syncStatus,
+    this.rejectReason,
   });
 
   @override
@@ -313,6 +377,10 @@ class _MotionLabResult extends StatelessWidget {
         if (date.isNotEmpty) ...[
           const SizedBox(height: 2),
           Text(date, style: const TextStyle(fontSize: 14, color: kTextSecondary)),
+        ],
+        if (syncStatus == 'pending' || syncStatus == 'rejected') ...[
+          const SizedBox(height: 6),
+          _SyncStatusChip(syncStatus: syncStatus!, rejectReason: rejectReason),
         ],
         const SizedBox(height: 16),
         DecoratedBox(
@@ -381,6 +449,8 @@ class _PostureResultSummary extends StatelessWidget {
           .toList(),
       runLabel: 'Run postural analysis',
       onRun: onRun,
+      syncStatus: entry['syncStatus'] as String?,
+      rejectReason: entry['rejectReason'] as String?,
     );
   }
 }
@@ -409,6 +479,8 @@ class _RunningResultSummary extends StatelessWidget {
       ],
       runLabel: 'Run running analysis',
       onRun: onRun,
+      syncStatus: entry['syncStatus'] as String?,
+      rejectReason: entry['rejectReason'] as String?,
     );
   }
 }
@@ -435,6 +507,41 @@ class _BowlingResultSummary extends StatelessWidget {
       ],
       runLabel: 'Run bowling analysis',
       onRun: onRun,
+      syncStatus: entry['syncStatus'] as String?,
+      rejectReason: entry['rejectReason'] as String?,
     );
   }
+}
+
+// ── Sync status (Step 19C.4D) ─────────────────────────────────────────────────
+// A confirmed ('synced') result shows no chip at all — exactly the plain
+// result view this screen has always shown. Only the two states that need
+// explaining get one, same visual language as the analysis screens' own
+// sync rows (kWarn icon, kTextSecondary caption, no gradients/glows).
+
+class _SyncStatusChip extends StatelessWidget {
+  final String syncStatus; // 'pending' | 'rejected'
+  final String? rejectReason;
+  const _SyncStatusChip({required this.syncStatus, this.rejectReason});
+
+  @override
+  Widget build(BuildContext context) {
+    final label = syncStatus == 'pending'
+        ? 'Saved on this device · Not yet synced'
+        : 'Saved on this device · ${_rejectionLabel(rejectReason)}';
+    return Row(
+      children: [
+        const Icon(Icons.cloud_off_rounded, size: 14, color: kWarn),
+        const SizedBox(width: 6),
+        Text(label, style: const TextStyle(color: kTextSecondary, fontSize: 12.5)),
+      ],
+    );
+  }
+
+  static String _rejectionLabel(String? reasonCode) => switch (reasonCode) {
+        'COOLDOWN_ACTIVE' => 'On cooldown',
+        'RELEASE_HELD_BACK' => 'Not available for your account right now',
+        'SUBSCRIPTION_REQUIRED' => 'Not included in your current plan',
+        _ => 'Not synced to the server',
+      };
 }

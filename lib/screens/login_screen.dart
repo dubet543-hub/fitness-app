@@ -62,11 +62,13 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _loadSavedCredentials() async {
-    final creds = await LocalLogStore.savedCredentials();
-    if (creds == null || !mounted) return;
+    // Step 19C.7: only the email is ever remembered now — see
+    // LocalLogStore's "Remembered email" section for why the password
+    // field is deliberately left for the athlete to type.
+    final email = await LocalLogStore.rememberedEmail();
+    if (email == null || !mounted) return;
     setState(() {
-      _emailCtrl.text = creds.email;
-      _passCtrl.text  = creds.password;
+      _emailCtrl.text = email;
       _remember       = true;
     });
   }
@@ -108,7 +110,7 @@ class _LoginScreenState extends State<LoginScreen> {
       await widget.onEmailSignIn(email, pass);
       await _recordConsent();
       if (_remember) {
-        await LocalLogStore.saveCredentials(email, pass);
+        await LocalLogStore.rememberEmail(email);
       } else {
         await LocalLogStore.clearCredentials();
       }
@@ -257,7 +259,7 @@ class _LoginScreenState extends State<LoginScreen> {
         value: _remember,
         onChanged: (v) => setState(() => _remember = v),
         label: const Text(
-          'Remember my email & password',
+          'Remember my email',
           style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.45),
         ),
       ),

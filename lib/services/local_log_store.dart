@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:shared_preferences/shared_preferences.dart';
 
 /// Local, on-device persistence for log-gating rules that the backend does not
@@ -7,6 +8,24 @@ import 'package:shared_preferences/shared_preferences.dart';
 ///    next 00:00 midnight).
 ///  • Body composition analysis — once every 2 weeks, with a stored history of
 ///    measurements so each metric can be charted against its real date.
+///
+/// ── Account isolation ───────────────────────────────────────────────────────
+/// The Bio Lab history keys below (`_kBcaHistory`/`_kPostureHistory`/
+/// `_kRunningHistory`/`_kBowlingHistory`) used to be single, global
+/// SharedPreferences keys shared by whichever account happened to be signed
+/// in on the device — a second account signing in on the same phone could
+/// read, and silently append to, the first account's saved assessments. That
+/// gap is fixed here by scoping every read/write of these histories (and the
+/// cooldown dates derived from them) to the authenticated athlete's stable
+/// backend id, via [setCurrentAccount] + [_scoped].
+///
+/// The OLD, unscoped keys are left exactly as they were: never written to
+/// again, never read by the normal (now-scoped) history methods, and
+/// deliberately NOT auto-assigned to whoever is signed in when this ships —
+/// there is no way to know, from the data alone, which account actually
+/// created them. They remain readable only through the clearly-named
+/// `legacyUnscoped*History()` accessors, preserved for a possible future,
+/// explicit recovery/ownership-verification flow.
 class LocalLogStore {
   LocalLogStore._();
 
@@ -25,6 +44,57 @@ class LocalLogStore {
   static const _kLegalAcceptedAt  = 'legal_accepted_at';       // ISO8601
 
   static const Duration bcaInterval = Duration(days: 14);
+
+  // ── Account scoping ─────────────────────────────────────────────────────
+  // In-memory only — re-established every time a session is restored or a
+  // sign-in completes (see lib/screens/auth_screen.dart), the same way
+  // EntitlementsService/AthleteMetricsService are refreshed on every auth
+  // transition. Never persisted itself, so there is nothing here to leak.
+
+  static String? _currentAthleteId;
+
+  /// Call whenever the signed-in account changes: after a successful
+  /// sign-in, after restoring a cached session, and on sign-out (with
+  /// `null`). [athleteId] must be the backend's stable user id (e.g.
+  /// `ApiUser.id`) — never an email address, which is not guaranteed unique
+  /// or stable as an account identifier here. An empty/blank value is
+  /// treated the same as `null` (no account), never as a valid id.
+  static void setCurrentAccount(String? athleteId) {
+    final trimmed = athleteId?.trim();
+    _currentAthleteId = (trimmed == null || trimmed.isEmpty) ? null : trimmed;
+  }
+
+  /// Test seam only — production code wanting to read the current account
+  /// should use [currentAccountId] below instead.
+  @visibleForTesting
+  static String? get debugCurrentAccount => _currentAthleteId;
+
+  /// The currently signed-in account's stable id, or null if none. Unlike
+  /// [debugCurrentAccount], this is for real app logic — e.g.
+  /// MotionLabEligibilityController (Step 19C.10) reads this to detect an
+  /// account switch that happened while a network request was in flight,
+  /// so it can discard a response that may no longer be about the
+  /// currently-signed-in account.
+  static String? get currentAccountId => _currentAthleteId;
+
+  /// Builds the per-account storage key for [baseKey]. Throws [StateError]
+  /// rather than ever falling back to the old shared/global key — a missing
+  /// or invalid account identity is a programming error to fix at the call
+  /// site, not a case to paper over by quietly reading/writing data that
+  /// could belong to a different athlete.
+  static String _scoped(String baseKey) {
+    final id = _currentAthleteId;
+    if (id == null) {
+      throw StateError(
+        'LocalLogStore: no authenticated account is set (tried to access '
+        '"$baseKey"). Call LocalLogStore.setCurrentAccount(athleteId) at '
+        'sign-in / session-restore before touching account-scoped history — '
+        'this is a deliberate fail-safe so a missing identity can never '
+        'silently fall back to shared, cross-account storage.',
+      );
+    }
+    return '$baseKey::$id';
+  }
 
   static String _dayKey(DateTime d) =>
       '${d.year.toString().padLeft(4, '0')}-'
@@ -64,6 +134,15 @@ class LocalLogStore {
   // is tracked until the user actively ticks the relevant box (at sign-in, or
   // in Privacy & Security settings). When a consent is off, the related feature
   // refuses to run.
+  //
+  // These stay on the OLD, unscoped keys on purpose, unlike the Bio Lab
+  // histories above: AuthScreen._signOut() explicitly clears them (see that
+  // file) so a different account signing in next never inherits a prior
+  // account's consent choice, without the cost/regression-risk of fully
+  // per-account-scoping three low-sensitivity boolean flags that several
+  // already-shipped, untouched screens read directly. The same applies to
+  // the recovery-log gate just below: it is cleared on sign-out instead of
+  // scoped, and self-expires at the next midnight regardless.
 
   /// Whether the user consents to recording their physical metrics, sleep, and
   /// fatigue — i.e. to saving daily wellness/recovery logs. Defaults to false:
@@ -127,6 +206,20 @@ class LocalLogStore {
     await prefs.remove(_kRecoveryDate);
   }
 
+  /// Clears every piece of local state that must not carry over to a
+  /// different account signing in on this device next, but that is kept on
+  /// a global (not account-scoped) key for the reasons given above: the
+  /// three consent flags and today's recovery-log gate. Call on sign-out —
+  /// never on session-restore, which must keep these for the SAME returning
+  /// account.
+  static Future<void> clearAccountSwitchState() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_kConsentDailyLogs);
+    await prefs.remove(_kConsentCamera);
+    await prefs.remove(_kConsentBca);
+    await prefs.remove(_kRecoveryDate);
+  }
+
   // ── Generic on-device history (JSON list-of-maps, oldest first) ───────────
   // Shared by every Bio Lab feature's saved results (body composition,
   // posture, running, bowling) — same shape, different storage key.
@@ -157,56 +250,178 @@ class LocalLogStore {
     await prefs.remove(key);
   }
 
-  // ── Body composition history & gate ────────────────────────────────────────
+  // ── Backend sync status on a history entry ─────────────────────────────────
+  // Every history entry MAY carry 'idempotencyKey' and 'syncStatus'
+  // ('pending' | 'synced' | 'rejected') fields alongside its tool-specific
+  // measurement fields — additive, so existing readers that only look at
+  // their own known fields (e.g. player_dashboard_screen.dart) are
+  // unaffected. 'syncStatus' absent means the entry predates this and is
+  // treated as already-local-only, same as 'pending' would be for display
+  // purposes, but is never auto-retried (see motion_lab_sync.dart) since
+  // there is no idempotencyKey to retry it with.
 
-  /// All stored body-composition measurements, oldest first. Each entry:
-  /// { date: ISO8601, isMale, weight, height, neck, abdomen, hip }
-  static Future<List<Map<String, dynamic>>> bcaHistory() => _history(_kBcaHistory);
-
-  static Future<void> addBcaEntry(Map<String, dynamic> entry) =>
-      _addHistoryEntry(_kBcaHistory, entry);
-
-  /// Wipes the locally-cached body-composition history and sync bookkeeping.
-  /// Paired with a server-side data deletion so nothing lingers on-device.
-  static Future<void> clearBcaHistory() async {
+  static Future<void> _updateEntrySyncStatus(
+    String key, {
+    required String idempotencyKey,
+    required String syncStatus,
+    String? serverId,
+    String? rejectReason,
+  }) async {
     final prefs = await SharedPreferences.getInstance();
-    await prefs.remove(_kBcaHistory);
-    await prefs.remove(_kBcaSyncedDates);
+    final raw = prefs.getString(key);
+    if (raw == null || raw.isEmpty) return;
+    List<dynamic> list;
+    try {
+      list = jsonDecode(raw) as List;
+    } catch (_) {
+      return;
+    }
+    var changed = false;
+    for (final entry in list) {
+      if (entry is Map && entry['idempotencyKey'] == idempotencyKey) {
+        entry['syncStatus'] = syncStatus;
+        if (serverId != null) entry['serverId'] = serverId;
+        if (rejectReason != null) entry['rejectReason'] = rejectReason;
+        changed = true;
+      }
+    }
+    if (changed) await prefs.setString(key, jsonEncode(list));
   }
 
-  // ── Posture analysis history ───────────────────────────────────────────────
+  /// Entries still needing a sync attempt for [key] — created locally
+  /// (addPostureEntry/etc. already ran) but never confirmed by the server,
+  /// and not permanently rejected by policy (cooldown/subscription/release-
+  /// holdback/conflict) — those stay visible in history but are excluded
+  /// here since retrying them with the same payload can never succeed. Only
+  /// entries that actually carry an idempotencyKey are retry candidates.
+  static Future<List<Map<String, dynamic>>> _unsyncedEntries(String key) async {
+    final all = await _history(key);
+    return all
+        .where((e) => e['syncStatus'] == 'pending' && e['idempotencyKey'] is String)
+        .toList();
+  }
 
-  /// All stored posture-screening results, oldest first. Each entry:
-  /// { date: ISO8601, mode: 'frontal'|'sagittal', results: [{label, value, detail}] }
-  static Future<List<Map<String, dynamic>>> postureHistory() => _history(_kPostureHistory);
+  // ── Body composition history & gate (account-scoped) ──────────────────────
+
+  /// All stored body-composition measurements for the current account,
+  /// oldest first. Each entry: { date: ISO8601, isMale, weight, height,
+  /// neck, abdomen, hip }
+  static Future<List<Map<String, dynamic>>> bcaHistory() => _history(_scoped(_kBcaHistory));
+
+  static Future<void> addBcaEntry(Map<String, dynamic> entry) =>
+      _addHistoryEntry(_scoped(_kBcaHistory), entry);
+
+  /// Wipes the current account's locally-cached body-composition history and
+  /// sync bookkeeping. Paired with a server-side data deletion so nothing
+  /// lingers on-device. Never touches the frozen legacy bucket — see
+  /// [legacyUnscopedBcaHistory].
+  static Future<void> clearBcaHistory() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove(_scoped(_kBcaHistory));
+    await prefs.remove(_scoped(_kBcaSyncedDates));
+  }
+
+  // ── Posture analysis history (account-scoped) ──────────────────────────────
+
+  /// All stored posture-screening results for the current account, oldest
+  /// first. Each entry: { date: ISO8601, mode: 'frontal'|'sagittal',
+  /// results: [{label, value, detail}] }
+  static Future<List<Map<String, dynamic>>> postureHistory() =>
+      _history(_scoped(_kPostureHistory));
 
   static Future<void> addPostureEntry(Map<String, dynamic> entry) =>
-      _addHistoryEntry(_kPostureHistory, entry);
+      _addHistoryEntry(_scoped(_kPostureHistory), entry);
 
-  static Future<void> clearPostureHistory() => _clearHistory(_kPostureHistory);
+  static Future<void> clearPostureHistory() => _clearHistory(_scoped(_kPostureHistory));
 
-  // ── Running analysis history ────────────────────────────────────────────────
+  /// Marks the posture entry carrying [idempotencyKey] with its backend
+  /// sync outcome. A no-op if no such entry exists (e.g. history was
+  /// cleared in the meantime).
+  static Future<void> updatePostureEntrySyncStatus({
+    required String idempotencyKey,
+    required String syncStatus,
+    String? serverId,
+    String? rejectReason,
+  }) => _updateEntrySyncStatus(_scoped(_kPostureHistory),
+      idempotencyKey: idempotencyKey, syncStatus: syncStatus,
+      serverId: serverId, rejectReason: rejectReason);
 
-  /// All stored running-form results, oldest first. Each entry:
-  /// { date, trunkLean, kneeDrive, hipDrop, armSwing, headPosition,
-  ///   footStrike, cadence, overallScore }
-  static Future<List<Map<String, dynamic>>> runningHistory() => _history(_kRunningHistory);
+  /// Posture entries saved locally but not yet confirmed by the server —
+  /// candidates for a manual "Retry" action. See [_unsyncedEntries].
+  static Future<List<Map<String, dynamic>>> unsyncedPostureEntries() =>
+      _unsyncedEntries(_scoped(_kPostureHistory));
+
+  // ── Running analysis history (account-scoped) ───────────────────────────────
+
+  /// All stored running-form results for the current account, oldest first.
+  /// Each entry: { date, trunkLean, kneeDrive, hipDrop, armSwing,
+  /// headPosition, footStrike, cadence, overallScore }
+  static Future<List<Map<String, dynamic>>> runningHistory() =>
+      _history(_scoped(_kRunningHistory));
 
   static Future<void> addRunningEntry(Map<String, dynamic> entry) =>
-      _addHistoryEntry(_kRunningHistory, entry);
+      _addHistoryEntry(_scoped(_kRunningHistory), entry);
 
-  static Future<void> clearRunningHistory() => _clearHistory(_kRunningHistory);
+  static Future<void> clearRunningHistory() => _clearHistory(_scoped(_kRunningHistory));
 
-  // ── Bowling analysis history ────────────────────────────────────────────────
+  /// Marks the running entry carrying [idempotencyKey] with its backend
+  /// sync outcome. A no-op if no such entry exists.
+  static Future<void> updateRunningEntrySyncStatus({
+    required String idempotencyKey,
+    required String syncStatus,
+    String? serverId,
+    String? rejectReason,
+  }) => _updateEntrySyncStatus(_scoped(_kRunningHistory),
+      idempotencyKey: idempotencyKey, syncStatus: syncStatus,
+      serverId: serverId, rejectReason: rejectReason);
 
-  /// All stored bowling-action results, oldest first. Each entry:
-  /// { date, type: 'fast'|'spin', trunkLean, armArc, frontKnee, headPosition, bodyTilt }
-  static Future<List<Map<String, dynamic>>> bowlingHistory() => _history(_kBowlingHistory);
+  /// Running entries saved locally but not yet confirmed by the server —
+  /// candidates for a manual "Retry" action.
+  static Future<List<Map<String, dynamic>>> unsyncedRunningEntries() =>
+      _unsyncedEntries(_scoped(_kRunningHistory));
+
+  // ── Bowling analysis history (account-scoped) ───────────────────────────────
+
+  /// All stored bowling-action results for the current account, oldest
+  /// first. Each entry: { date, type: 'fast'|'spin', trunkLean, armArc,
+  /// frontKnee, headPosition, bodyTilt }
+  static Future<List<Map<String, dynamic>>> bowlingHistory() =>
+      _history(_scoped(_kBowlingHistory));
 
   static Future<void> addBowlingEntry(Map<String, dynamic> entry) =>
-      _addHistoryEntry(_kBowlingHistory, entry);
+      _addHistoryEntry(_scoped(_kBowlingHistory), entry);
 
-  static Future<void> clearBowlingHistory() => _clearHistory(_kBowlingHistory);
+  static Future<void> clearBowlingHistory() => _clearHistory(_scoped(_kBowlingHistory));
+
+  /// Marks the bowling entry carrying [idempotencyKey] with its backend
+  /// sync outcome. A no-op if no such entry exists.
+  static Future<void> updateBowlingEntrySyncStatus({
+    required String idempotencyKey,
+    required String syncStatus,
+    String? serverId,
+    String? rejectReason,
+  }) => _updateEntrySyncStatus(_scoped(_kBowlingHistory),
+      idempotencyKey: idempotencyKey, syncStatus: syncStatus,
+      serverId: serverId, rejectReason: rejectReason);
+
+  /// Bowling entries saved locally but not yet confirmed by the server —
+  /// candidates for a manual "Retry" action.
+  static Future<List<Map<String, dynamic>>> unsyncedBowlingEntries() =>
+      _unsyncedEntries(_scoped(_kBowlingHistory));
+
+  // ── Frozen legacy history (pre-account-isolation, read-only) ──────────────
+  // These read the OLD global keys directly — never scoped, never written to
+  // by this app any more. They exist only so a future, explicit recovery/
+  // ownership-verification flow can still get at this data; nothing in the
+  // app calls these today.
+
+  static Future<List<Map<String, dynamic>>> legacyUnscopedBcaHistory() => _history(_kBcaHistory);
+  static Future<List<Map<String, dynamic>>> legacyUnscopedPostureHistory() =>
+      _history(_kPostureHistory);
+  static Future<List<Map<String, dynamic>>> legacyUnscopedRunningHistory() =>
+      _history(_kRunningHistory);
+  static Future<List<Map<String, dynamic>>> legacyUnscopedBowlingHistory() =>
+      _history(_kBowlingHistory);
 
   // ── Bio Lab tool locks (posture / running / bowling) ───────────────────────
   // Same 14-day cadence as body composition (bcaInterval): each tool locks
@@ -249,14 +464,15 @@ class LocalLogStore {
 
   static Future<Set<String>> bcaSyncedDates() async {
     final prefs = await SharedPreferences.getInstance();
-    return (prefs.getStringList(_kBcaSyncedDates) ?? const []).toSet();
+    return (prefs.getStringList(_scoped(_kBcaSyncedDates)) ?? const []).toSet();
   }
 
   static Future<void> markBcaSynced(String isoDate) async {
     final prefs = await SharedPreferences.getInstance();
-    final set = (prefs.getStringList(_kBcaSyncedDates) ?? <String>[]).toSet();
+    final key = _scoped(_kBcaSyncedDates);
+    final set = (prefs.getStringList(key) ?? <String>[]).toSet();
     set.add(isoDate);
-    await prefs.setStringList(_kBcaSyncedDates, set.toList());
+    await prefs.setStringList(key, set.toList());
   }
 
   /// The most recent analysis date, or null if none recorded.
@@ -280,40 +496,57 @@ class LocalLogStore {
     return DateTime.now().isBefore(next);
   }
 
-  // ── Saved login credentials ("Remember me") ─────────────────────────────────
-  // NOTE: stored in plaintext via SharedPreferences. Fine for a convenience
-  // "remember me" on a personal device; swap to flutter_secure_storage if the
-  // password needs to be encrypted at rest.
+  // ── Remembered email ("Remember me") ────────────────────────────────────
+  // Step 19C.7: this used to also store the raw password in plaintext so
+  // the login form could auto-fill and effectively auto-sign-in. That is
+  // gone — a password is never persisted for this purpose any more. The
+  // actual "stay signed in" experience "Remember me" is meant to provide
+  // is already fully delivered by the session token (now in platform-
+  // secure storage, see services/secure_token_store.dart): as long as that
+  // token is valid, AuthScreen's _restoreSession() signs the athlete back
+  // in without ever showing this form at all. What's kept here is only the
+  // low-sensitivity, non-secret convenience of not having to retype an
+  // email address on the rare occasion the login form IS shown (first
+  // install, or after an explicit sign-out).
 
-  /// Whether the user opted to keep their login saved.
+  /// Whether the user opted to keep their email remembered.
   static Future<bool> rememberLogin() async {
     final prefs = await SharedPreferences.getInstance();
     return prefs.getBool(_kRememberLogin) ?? false;
   }
 
-  /// The saved credentials, or null when "remember me" is off / nothing stored.
-  static Future<({String email, String password})?> savedCredentials() async {
+  /// The remembered email, or null when "remember me" is off / nothing saved.
+  static Future<String?> rememberedEmail() async {
     final prefs = await SharedPreferences.getInstance();
     if (!(prefs.getBool(_kRememberLogin) ?? false)) return null;
-    final email = prefs.getString(_kSavedEmail);
-    final pass  = prefs.getString(_kSavedPassword);
-    if (email == null || pass == null) return null;
-    return (email: email, password: pass);
+    return prefs.getString(_kSavedEmail);
   }
 
-  /// Persist credentials so the login form can auto-fill next launch.
-  static Future<void> saveCredentials(String email, String password) async {
+  /// Remembers [email] so the login form can auto-fill it next time.
+  static Future<void> rememberEmail(String email) async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kRememberLogin, true);
     await prefs.setString(_kSavedEmail, email);
-    await prefs.setString(_kSavedPassword, password);
   }
 
-  /// Forget any saved credentials (when "remember me" is unchecked).
+  /// Forgets the remembered email (when "remember me" is unchecked, or on
+  /// sign-out — see auth_screen.dart).
   static Future<void> clearCredentials() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.setBool(_kRememberLogin, false);
     await prefs.remove(_kSavedEmail);
+    await prefs.remove(_kSavedPassword); // one-time cleanup of the old field
+  }
+
+  /// One-time cleanup for a device upgrading from before Step 19C.7: wipes
+  /// any plaintext password left over from the old Remember-Me design
+  /// WITHOUT touching whether an email is currently remembered — unlike
+  /// [clearCredentials], this must run on every app launch (see
+  /// auth_screen.dart's _restoreSession) without undoing a legitimately
+  /// signed-in session's "remember me" choice. A no-op once the field is
+  /// gone, so safe to keep calling on every launch indefinitely.
+  static Future<void> purgeLegacyPlaintextPassword() async {
+    final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_kSavedPassword);
   }
 }
