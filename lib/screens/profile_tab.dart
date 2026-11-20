@@ -91,6 +91,28 @@ class _ProfileTabState extends State<ProfileTab> {
   void _go(WidgetBuilder builder) =>
       Navigator.push(context, MaterialPageRoute(builder: builder));
 
+  Future<void> _confirmSignOut() async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Sign out?'),
+        content: const Text("You'll need to sign in again to use SolidCore AMS."),
+        actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Sign out', style: TextStyle(color: kDanger)),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true) widget.onLogout();
+  }
+
   void _goPersonal() async {
     final result = await Navigator.push<Map<String, String>>(
       context,
@@ -127,7 +149,11 @@ class _ProfileTabState extends State<ProfileTab> {
             // ── Identity ────────────────────────────────────────────────────
             Row(
               children: [
-                ExcludeSemantics(
+                Semantics(
+                  button: true,
+                  container: true,
+                  label: 'Edit profile photo and personal info',
+                  excludeSemantics: true,
                   child: InkResponse(
                     onTap: () { hapticSelect(); _goPersonal(); },
                     radius: 36,
@@ -201,10 +227,8 @@ class _ProfileTabState extends State<ProfileTab> {
             // ── Account ─────────────────────────────────────────────────────
             const _GroupLabel('Account'),
             _MenuGroup(items: [
-              _MenuItem(icon: Icons.person_outline_rounded,     label: 'Personal info',      onTap: _goPersonal),
-              _MenuItem(icon: Icons.workspace_premium_outlined, label: 'Subscription',       onTap: () => _go((_) => const SubscriptionPage())),
-              _MenuItem(icon: Icons.notifications_none_rounded, label: 'Notifications',      onTap: () => _go((_) => const NotificationsPage())),
-              _MenuItem(icon: Icons.lock_outline_rounded,       label: 'Privacy & security', onTap: () => _go((_) => PrivacySecurityPage(onLoggedOut: widget.onLogout))),
+              _MenuItem(icon: Icons.person_outline_rounded,     label: 'Personal info', onTap: _goPersonal),
+              _MenuItem(icon: Icons.workspace_premium_outlined, label: 'Subscription',  onTap: () => _go((_) => const SubscriptionPage())),
             ]),
 
             const SizedBox(height: 24),
@@ -212,7 +236,16 @@ class _ProfileTabState extends State<ProfileTab> {
             // ── Preferences ─────────────────────────────────────────────────
             const _GroupLabel('Preferences'),
             _MenuGroup(items: [
-              _MenuItem(icon: Icons.language_rounded, label: 'Language', onTap: () => _go((_) => const UnitsLanguagePage())),
+              _MenuItem(icon: Icons.notifications_none_rounded, label: 'Notifications', onTap: () => _go((_) => const NotificationsPage())),
+              _MenuItem(icon: Icons.language_rounded,           label: 'Language',      onTap: () => _go((_) => const UnitsLanguagePage())),
+            ]),
+
+            const SizedBox(height: 24),
+
+            // ── Privacy & security ───────────────────────────────────────────
+            const _GroupLabel('Privacy & security'),
+            _MenuGroup(items: [
+              _MenuItem(icon: Icons.lock_outline_rounded, label: 'Privacy & security', onTap: () => _go((_) => PrivacySecurityPage(onLoggedOut: widget.onLogout))),
             ]),
 
             const SizedBox(height: 24),
@@ -220,19 +253,26 @@ class _ProfileTabState extends State<ProfileTab> {
             // ── Support ─────────────────────────────────────────────────────
             const _GroupLabel('Support'),
             _MenuGroup(items: [
-              _MenuItem(icon: Icons.help_outline_rounded, label: 'Help center',     onTap: () => _go((_) => const HelpCenterPage())),
-              _MenuItem(icon: Icons.chat_bubble_outline_rounded, label: 'Send feedback', onTap: () => _go((_) => const FeedbackPage())),
-              _MenuItem(icon: Icons.info_outline_rounded, label: 'About SolidCore', onTap: () => _go((_) => const AboutPage())),
+              _MenuItem(icon: Icons.help_outline_rounded,        label: 'Help center',        onTap: () => _go((_) => const HelpCenterPage())),
+              _MenuItem(icon: Icons.chat_bubble_outline_rounded, label: 'Send feedback',       onTap: () => _go((_) => const FeedbackPage())),
+              _MenuItem(icon: Icons.description_outlined,        label: 'Terms & conditions',  onTap: () => _go((_) => const TermsPage())),
+              _MenuItem(icon: Icons.privacy_tip_outlined,        label: 'Privacy policy',      onTap: () => _go((_) => const PrivacyPolicyPage())),
             ]),
 
             const SizedBox(height: 24),
 
-            // ── Legal ───────────────────────────────────────────────────────
-            const _GroupLabel('Legal'),
+            // ── About ───────────────────────────────────────────────────────
+            const _GroupLabel('About'),
             _MenuGroup(items: [
-              _MenuItem(icon: Icons.description_outlined, label: 'Terms & conditions', onTap: () => _go((_) => const TermsPage())),
-              _MenuItem(icon: Icons.privacy_tip_outlined, label: 'Privacy policy',     onTap: () => _go((_) => const PrivacyPolicyPage())),
+              _MenuItem(icon: Icons.info_outline_rounded, label: 'About SolidCore', onTap: () => _go((_) => const AboutPage())),
             ]),
+            const SizedBox(height: 10),
+            const Center(
+              child: Text(
+                'v1.0.0 · SolidCore AMS',
+                style: TextStyle(fontSize: 12, color: kTextMuted),
+              ),
+            ),
 
             const SizedBox(height: 32),
 
@@ -242,17 +282,9 @@ class _ProfileTabState extends State<ProfileTab> {
                 icon: Icons.logout_rounded,
                 label: 'Sign out',
                 destructive: true,
-                onTap: widget.onLogout,
+                onTap: _confirmSignOut,
               ),
             ]),
-
-            const SizedBox(height: 20),
-            const Center(
-              child: Text(
-                'v1.0.0 · SolidCore AMS',
-                style: TextStyle(fontSize: 12, color: kTextMuted),
-              ),
-            ),
           ],
         ),
       ),

@@ -547,11 +547,14 @@ class _PrivacySecurityPageState extends State<PrivacySecurityPage> {
 
           const _SectionLabel('Danger zone'),
           _Group(children: [
-            _RowItem(
+            // No verified backend workflow exists for this yet — shown as an
+            // inert, clearly-labelled placeholder rather than a button that
+            // claims to work. Use "Delete account" below for an account that
+            // needs to be removed.
+            const _RowItem(
               icon: Icons.person_off_outlined,
               label: 'Deactivate account',
-              destructive: true,
-              onTap: () => _snack('Deactivation requires confirmation'),
+              comingSoonLabel: 'Coming soon',
             ),
             _RowItem(
               icon: Icons.delete_sweep_outlined,
@@ -616,27 +619,47 @@ class _RowItem extends StatelessWidget {
   final String   label;
   final bool     destructive;
   final VoidCallback? onTap;
-  const _RowItem({required this.icon, required this.label, this.destructive = false, this.onTap});
+  // When set, the row renders muted and inert regardless of [onTap] — for an
+  // existing action with no working backend behind it yet, so it never
+  // claims to do something it can't.
+  final String? comingSoonLabel;
+  const _RowItem({
+    required this.icon, required this.label, this.destructive = false,
+    this.onTap, this.comingSoonLabel,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final disabled = comingSoonLabel != null;
+    final fg = disabled ? kTextMuted : (destructive ? kDanger : kTextPrimary);
     return InkWell(
-      onTap: onTap == null ? null : () { hapticSelect(); onTap!(); },
+      onTap: (disabled || onTap == null) ? null : () { hapticSelect(); onTap!(); },
       child: ConstrainedBox(
         constraints: const BoxConstraints(minHeight: 54),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
           child: Row(
             children: [
-              Icon(icon, size: 22, color: destructive ? kDanger : kTextSecondary),
+              Icon(icon, size: 22, color: disabled ? kTextMuted : (destructive ? kDanger : kTextSecondary)),
               const SizedBox(width: 14),
               Expanded(
                 child: Text(
                   label,
-                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: destructive ? kDanger : kTextPrimary),
+                  style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: fg),
                 ),
               ),
-              if (!destructive)
+              if (disabled)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: kCardAlt,
+                    borderRadius: BorderRadius.circular(8),
+                    border: Border.all(color: kBorder, width: 0.6),
+                  ),
+                  child: Text(comingSoonLabel!,
+                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: kTextMuted)),
+                )
+              else if (!destructive)
                 const Icon(Icons.chevron_right_rounded, size: 20, color: kTextMuted),
             ],
           ),

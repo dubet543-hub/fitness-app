@@ -51,7 +51,16 @@ class _UnitsLanguagePageState extends State<UnitsLanguagePage> {
     ('ko', '한국어'),
   ];
 
-  String _language = 'en';
+  // The language the app actually renders in today — not configurable, since
+  // no localization system exists yet. Shown so the "Currently applied" /
+  // "Saved preference" distinction below is never a lie either way.
+  static const _appliedLanguage = 'en';
+
+  // A preference saved from before this page made clear that only English is
+  // actually applied. Kept exactly as the user left it — never reset or
+  // deleted — so it's honoured automatically the moment localization ships.
+  String _savedPreference = 'en';
+  bool _loaded = false;
 
   @override
   void initState() {
@@ -63,17 +72,22 @@ class _UnitsLanguagePageState extends State<UnitsLanguagePage> {
     final prefs = await SharedPreferences.getInstance();
     if (!mounted) return;
     setState(() {
-      _language = prefs.getString(_kLanguage) ?? 'en';
+      _savedPreference = prefs.getString(_kLanguage) ?? 'en';
+      _loaded = true;
     });
   }
 
   Future<void> _setLanguage(String code) async {
-    setState(() => _language = code);
+    setState(() => _savedPreference = code);
     (await SharedPreferences.getInstance()).setString(_kLanguage, code);
   }
 
+  String _labelFor(String code) =>
+      _languages.firstWhere((l) => l.$1 == code, orElse: () => ('en', 'English')).$2;
+
   @override
   Widget build(BuildContext context) {
+    final hasUnappliedPreference = _loaded && _savedPreference != _appliedLanguage;
     return Scaffold(
       backgroundColor: kBg,
       appBar: AppBar(title: const Text('Language')),
@@ -81,20 +95,59 @@ class _UnitsLanguagePageState extends State<UnitsLanguagePage> {
         physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(kGutter, 16, kGutter, 32),
         children: [
+          _Notice(
+            text: hasUnappliedPreference
+                ? 'SolidCore is currently available in English only — more '
+                  'languages are coming soon. Your saved preference '
+                  '(${_labelFor(_savedPreference)}) is kept and will be '
+                  'applied automatically once translations are available.'
+                : 'SolidCore is currently available in English only. More '
+                  'languages are coming soon.',
+          ),
+          const SizedBox(height: 16),
+
           // ── Language ─────────────────────────────────────────────
           _Group(children: [
             for (final (code, label) in _languages)
               _RadioTile(
                 label: label,
-                subtitle: code == 'en' ? 'Default' : '',
-                selected: _language == code,
-                onTap: () => _setLanguage(code),
+                subtitle: code == 'en'
+                    ? 'Currently applied'
+                    : (code == _savedPreference ? 'Saved — not yet applied' : ''),
+                selected: code == _appliedLanguage,
+                comingSoon: code != 'en',
+                onTap: code == 'en' ? () => _setLanguage(code) : null,
               ),
           ]),
         ],
       ),
     );
   }
+}
+
+class _Notice extends StatelessWidget {
+  final String text;
+  const _Notice({required this.text});
+
+  @override
+  Widget build(BuildContext context) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+    decoration: BoxDecoration(
+      color: kCard,
+      borderRadius: BorderRadius.circular(kRadiusSm),
+      border: Border.all(color: kBorder, width: 0.6),
+    ),
+    child: Row(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Icon(Icons.info_outline_rounded, size: 18, color: kTextSecondary),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Text(text, style: const TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4)),
+        ),
+      ],
+    ),
+  );
 }
 
 class _Group extends StatelessWidget {
@@ -125,16 +178,21 @@ class _Group extends StatelessWidget {
 class _RadioTile extends StatelessWidget {
   final String label, subtitle;
   final bool   selected;
-  final VoidCallback onTap;
-  const _RadioTile({required this.label, required this.subtitle, required this.selected, required this.onTap});
+  final bool   comingSoon;
+  final VoidCallback? onTap;
+  const _RadioTile({
+    required this.label, required this.subtitle, required this.selected,
+    this.comingSoon = false, this.onTap,
+  });
 
   @override
   Widget build(BuildContext context) {
+    final fg = comingSoon ? kTextMuted : kTextPrimary;
     return Semantics(
-      button: true,
+      button: onTap != null,
       selected: selected,
       child: InkWell(
-        onTap: () { if (!selected) hapticSelect(); onTap(); },
+        onTap: onTap == null ? null : () { if (!selected) hapticSelect(); onTap!(); },
         child: ConstrainedBox(
           constraints: const BoxConstraints(minHeight: 52),
           child: Padding(
@@ -146,7 +204,7 @@ class _RadioTile extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     mainAxisSize: MainAxisSize.min,
                     children: [
-                      Text(label, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: kTextPrimary)),
+                      Text(label, style: TextStyle(fontSize: 16, fontWeight: FontWeight.w500, color: fg)),
                       if (subtitle.isNotEmpty) ...[
                         const SizedBox(height: 2),
                         Text(subtitle, style: const TextStyle(fontSize: 13, color: kTextSecondary)),
@@ -155,12 +213,24 @@ class _RadioTile extends StatelessWidget {
                   ),
                 ),
                 const SizedBox(width: 12),
-                SizedBox(
-                  width: 22,
-                  child: selected
-                      ? const Icon(Icons.check_rounded, size: 22, color: kAccent)
-                      : null,
-                ),
+                if (comingSoon)
+                  Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 3),
+                    decoration: BoxDecoration(
+                      color: kCardAlt,
+                      borderRadius: BorderRadius.circular(8),
+                      border: Border.all(color: kBorder, width: 0.6),
+                    ),
+                    child: const Text('Coming soon',
+                        style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: kTextMuted)),
+                  )
+                else
+                  SizedBox(
+                    width: 22,
+                    child: selected
+                        ? const Icon(Icons.check_rounded, size: 22, color: kAccent)
+                        : null,
+                  ),
               ],
             ),
           ),

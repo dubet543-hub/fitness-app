@@ -208,6 +208,15 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
   final _tSprintsCtrl    = TextEditingController();
   final _tMaxHRCtrl      = TextEditingController();
   final _tAvgHRCtrl      = TextEditingController();
+  final _tPrimaryDurFocus = FocusNode();
+  final _tDistFocus       = FocusNode();
+  final _tSprintsFocus    = FocusNode();
+  final _tMaxHRFocus      = FocusNode();
+  final _tAvgHRFocus      = FocusNode();
+  // Inline validation messages shown under the relevant field, cleared as
+  // soon as the user interacts with that field again.
+  String? _tTypeError;
+  String? _tDurationError;
 
   // ── Skill form ─────────────────────────────────────────────────────────────
   bool _showSkillForm = false;
@@ -219,6 +228,12 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
   final _sBallsCtrl      = TextEditingController();
   final _sMaxHRCtrl      = TextEditingController();
   final _sAvgHRCtrl      = TextEditingController();
+  final _sDurFocus    = FocusNode();
+  final _sBallsFocus  = FocusNode();
+  final _sMaxHRFocus  = FocusNode();
+  final _sAvgHRFocus  = FocusNode();
+  String? _sTypeError;
+  String? _sDurationError;
 
   bool _loadingSessions = true;
   String? _sessionError;
@@ -235,6 +250,10 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
       _tPrimaryDurCtrl, _tDistCtrl, _tSprintsCtrl, _tMaxHRCtrl, _tAvgHRCtrl,
       _sDurCtrl, _sBallsCtrl, _sMaxHRCtrl, _sAvgHRCtrl,
     ]) { c.dispose(); }
+    for (final f in [
+      _tPrimaryDurFocus, _tDistFocus, _tSprintsFocus, _tMaxHRFocus, _tAvgHRFocus,
+      _sDurFocus, _sBallsFocus, _sMaxHRFocus, _sAvgHRFocus,
+    ]) { f.dispose(); }
     super.dispose();
   }
 
@@ -549,9 +568,13 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
       _snack("Daily limit reached — max $_maxTrainingPerDay training sessions per day");
       return;
     }
-    if (_tPrimaryTypes.isEmpty) { _snack("Select at least one session type"); return; }
     final dur = int.tryParse(_tPrimaryDurCtrl.text.trim()) ?? 0;
-    if (dur <= 0) { _snack("Enter a valid duration"); return; }
+    final typeError = _tPrimaryTypes.isEmpty ? "Select a session type" : null;
+    final durationError = dur <= 0 ? "Enter a duration greater than 0" : null;
+    if (typeError != null || durationError != null) {
+      setState(() { _tTypeError = typeError; _tDurationError = durationError; });
+      return;
+    }
 
     final capturedPrimaryTypes = Set<PrimarySessionType>.from(_tPrimaryTypes);
     final capturedPrimaryRpe = _tPrimaryRpe;
@@ -588,9 +611,9 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
       _clearTrainingForm();
       setState(() => _showTrainingForm = false);
       await _loadSessions();
-      _snack(editing != null ? "Training session updated!" : "Training session logged!");
+      _snack(editing != null ? "Training session updated" : "Training session logged");
     } catch (err) {
-      _snack("Failed to save training session: $err");
+      _snack("Couldn't save training session — $err");
     } finally {
       if (mounted) setState(() => _submittingTraining = false);
     }
@@ -607,9 +630,13 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
       _snack("Daily limit reached — max $_maxSkillPerDay skill sessions per day");
       return;
     }
-    if (_sTypes.isEmpty) { _snack("Select at least one skill type"); return; }
     final dur = int.tryParse(_sDurCtrl.text.trim()) ?? 0;
-    if (dur <= 0) { _snack("Enter a valid duration"); return; }
+    final typeError = _sTypes.isEmpty ? "Select a skill type" : null;
+    final durationError = dur <= 0 ? "Enter a duration greater than 0" : null;
+    if (typeError != null || durationError != null) {
+      setState(() { _sTypeError = typeError; _sDurationError = durationError; });
+      return;
+    }
 
     final capturedTypes = Set<SkillSessionType>.from(_sTypes);
     final capturedRpe = _sRpe;
@@ -638,9 +665,9 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
       _clearSkillForm();
       setState(() => _showSkillForm = false);
       await _loadSessions();
-      _snack(editing != null ? "Skill session updated!" : "Skill session logged!");
+      _snack(editing != null ? "Skill session updated" : "Skill session logged");
     } catch (err) {
-      _snack("Failed to save skill session: $err");
+      _snack("Couldn't save skill session — $err");
     } finally {
       if (mounted) setState(() => _submittingSkill = false);
     }
@@ -657,6 +684,8 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
     _tMaxHRCtrl.clear();
     _tAvgHRCtrl.clear();
     _editingTraining = null;
+    _tTypeError = null;
+    _tDurationError = null;
   }
 
   void _clearSkillForm() {
@@ -667,6 +696,78 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
     _sMaxHRCtrl.clear();
     _sAvgHRCtrl.clear();
     _editingSkill = null;
+    _sTypeError = null;
+    _sDurationError = null;
+  }
+
+  bool _sameTypes<T>(Set<T> a, Set<T> b) => a.length == b.length && a.containsAll(b);
+
+  /// True if the training form has data worth confirming before discarding.
+  /// A fresh form is dirty once anything is entered; an edit in progress is
+  /// dirty only once a field actually differs from the session being edited
+  /// — otherwise cancelling an untouched edit would wrongly warn about
+  /// "unsaved changes" that were never made.
+  bool get _trainingFormDirty {
+    final editing = _editingTraining;
+    if (editing == null) {
+      return _tPrimaryTypes.isNotEmpty ||
+          _tPrimaryDurCtrl.text.trim().isNotEmpty ||
+          _tPrimaryRpe != 5 ||
+          _tDistCtrl.text.trim().isNotEmpty ||
+          _tSprintsCtrl.text.trim().isNotEmpty ||
+          _tMaxHRCtrl.text.trim().isNotEmpty ||
+          _tAvgHRCtrl.text.trim().isNotEmpty;
+    }
+    return !_sameTypes(_tPrimaryTypes, editing.primaryTypes) ||
+        _tPrimaryDurCtrl.text.trim() != editing.primaryDuration.toString() ||
+        _tPrimaryRpe != editing.primaryRpe ||
+        _tDistCtrl.text.trim() != (editing.distance?.toString() ?? '') ||
+        _tSprintsCtrl.text.trim() != (editing.sprints?.toString() ?? '') ||
+        _tMaxHRCtrl.text.trim() != (editing.maxHR?.toString() ?? '') ||
+        _tAvgHRCtrl.text.trim() != (editing.avgHR?.toString() ?? '');
+  }
+
+  bool get _skillFormDirty {
+    final editing = _editingSkill;
+    if (editing == null) {
+      return _sTypes.isNotEmpty ||
+          _sDurCtrl.text.trim().isNotEmpty ||
+          _sRpe != 5 ||
+          _sBallsCtrl.text.trim().isNotEmpty ||
+          _sMaxHRCtrl.text.trim().isNotEmpty ||
+          _sAvgHRCtrl.text.trim().isNotEmpty;
+    }
+    return !_sameTypes(_sTypes, editing.types) ||
+        _sDurCtrl.text.trim() != editing.duration.toString() ||
+        _sRpe != editing.rpe ||
+        _sBallsCtrl.text.trim() != (editing.ballsBowled?.toString() ?? '') ||
+        _sMaxHRCtrl.text.trim() != (editing.maxHR?.toString() ?? '') ||
+        _sAvgHRCtrl.text.trim() != (editing.avgHR?.toString() ?? '');
+  }
+
+  /// Shows a "discard unsaved changes?" confirmation when closing a form that
+  /// has data in it; returns true if the caller should proceed with closing.
+  Future<bool> _confirmDiscard() async {
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text("Discard this session?"),
+        content: const Text(
+            "You have unsaved changes. If you leave now, they won't be saved."),
+        actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text("Keep editing"),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text("Discard", style: TextStyle(color: kDanger)),
+          ),
+        ],
+      ),
+    );
+    return result ?? false;
   }
 
   /// Opens the training form pre-filled with an existing session's values,
@@ -721,41 +822,45 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
   // ── Log Tab ───────────────────────────────────────────────────────────────
 
   Widget _buildLogTab() {
-    return SingleChildScrollView(
-      physics: const BouncingScrollPhysics(),
-      padding: const EdgeInsets.fromLTRB(kGutter, 8, kGutter, 40),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (_loadingSessions) ...[
-            const ClipRRect(
-              borderRadius: BorderRadius.all(Radius.circular(2)),
-              child: LinearProgressIndicator(minHeight: 2),
-            ),
-            const SizedBox(height: 12),
-          ],
-          if (_sessionError != null) ...[
-            _Card(
-              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
-              child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                const Icon(Icons.error_outline_rounded, size: 18, color: kDanger),
-                const SizedBox(width: 10),
-                Expanded(
-                  child: Text(
-                    'Failed to sync sessions: $_sessionError',
-                    style: const TextStyle(fontSize: 13, color: kTextSecondary, height: 1.4),
+    return GestureDetector(
+      behavior: HitTestBehavior.opaque,
+      onTap: () => FocusScope.of(context).unfocus(),
+      child: SingleChildScrollView(
+        physics: const BouncingScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(kGutter, 8, kGutter, 40),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_loadingSessions) ...[
+              const ClipRRect(
+                borderRadius: BorderRadius.all(Radius.circular(2)),
+                child: LinearProgressIndicator(minHeight: 2),
+              ),
+              const SizedBox(height: 12),
+            ],
+            if (_sessionError != null) ...[
+              _Card(
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+                child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+                  const Icon(Icons.error_outline_rounded, size: 18, color: kDanger),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Text(
+                      'Failed to sync sessions: $_sessionError',
+                      style: const TextStyle(fontSize: 13, color: kTextSecondary, height: 1.4),
+                    ),
                   ),
-                ),
-              ]),
-            ),
+                ]),
+              ),
+              const SizedBox(height: 16),
+            ],
+            _buildTrainingSessions(),
             const SizedBox(height: 16),
+            _buildSkillSessions(),
+            const SizedBox(height: 28),
+            _buildDayByDayHistory(),
           ],
-          _buildTrainingSessions(),
-          const SizedBox(height: 16),
-          _buildSkillSessions(),
-          const SizedBox(height: 28),
-          _buildDayByDayHistory(),
-        ],
+        ),
       ),
     );
   }
@@ -788,8 +893,13 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
             _DailyLimitNotice(text: "Daily training limit reached ($_maxTrainingPerDay sessions).")
           else
             OutlinedButton.icon(
-              onPressed: () {
+              onPressed: () async {
                 hapticSelect();
+                if (_showTrainingForm && _trainingFormDirty) {
+                  final discard = await _confirmDiscard();
+                  if (!discard) return;
+                }
+                if (!mounted) return;
                 setState(() {
                   _showTrainingForm = !_showTrainingForm;
                   if (!_showTrainingForm) _clearTrainingForm();
@@ -821,27 +931,57 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
             // of piling up (the Set only ever held one PrimarySessionType by
             // convention, but toggling by add/remove let a second tap leave
             // both selected).
-            onToggle: (v) => setState(() => _tPrimaryTypes
-              ..clear()
-              ..add(v)),
+            onToggle: (v) => setState(() {
+              _tPrimaryTypes..clear()..add(v);
+              _tTypeError = null;
+            }),
           ),
+          if (_tTypeError != null) _InlineFieldError(_tTypeError!),
           const SizedBox(height: 20),
-          _NumField(ctrl: _tPrimaryDurCtrl, label: "Duration (minutes)"),
+          _NumField(
+            ctrl: _tPrimaryDurCtrl,
+            label: "Duration (minutes)",
+            errorText: _tDurationError,
+            focusNode: _tPrimaryDurFocus,
+            textInputAction: TextInputAction.next,
+            onChanged: _tDurationError == null ? null : () => setState(() => _tDurationError = null),
+            onEditingComplete: () => (showExtra ? _tDistFocus : _tMaxHRFocus).requestFocus(),
+          ),
           const SizedBox(height: 20),
           const _FieldLabel("RPE — primary session"),
           const SizedBox(height: 4),
           _RpeSlider(value: _tPrimaryRpe, onChanged: (v) => setState(() => _tPrimaryRpe = v)),
           if (showExtra) ...[
             const SizedBox(height: 20),
-            _NumField(ctrl: _tDistCtrl,    label: "Distance (metres) — Endurance / HIIT"),
+            const _FieldLabel("Endurance / HIIT details"),
+            const SizedBox(height: 8),
+            _NumField(
+              ctrl: _tDistCtrl, label: "Distance (metres)", optional: true,
+              focusNode: _tDistFocus, textInputAction: TextInputAction.next,
+              onEditingComplete: () => _tSprintsFocus.requestFocus(),
+            ),
             const SizedBox(height: 12),
-            _NumField(ctrl: _tSprintsCtrl, label: "Total sprints (High Intensity Running)"),
+            _NumField(
+              ctrl: _tSprintsCtrl, label: "Total sprints", optional: true,
+              focusNode: _tSprintsFocus, textInputAction: TextInputAction.next,
+              onEditingComplete: () => _tMaxHRFocus.requestFocus(),
+            ),
           ],
           const SizedBox(height: 20),
+          const _FieldLabel("Heart rate"),
+          const SizedBox(height: 8),
           Row(children: [
-            Expanded(child: _NumField(ctrl: _tMaxHRCtrl, label: "Max HR")),
+            Expanded(child: _NumField(
+              ctrl: _tMaxHRCtrl, label: "Max HR", optional: true,
+              focusNode: _tMaxHRFocus, textInputAction: TextInputAction.next,
+              onEditingComplete: () => _tAvgHRFocus.requestFocus(),
+            )),
             const SizedBox(width: 12),
-            Expanded(child: _NumField(ctrl: _tAvgHRCtrl, label: "Avg HR")),
+            Expanded(child: _NumField(
+              ctrl: _tAvgHRCtrl, label: "Avg HR", optional: true,
+              focusNode: _tAvgHRFocus, textInputAction: TextInputAction.done,
+              onEditingComplete: () => _tAvgHRFocus.unfocus(),
+            )),
           ]),
           const SizedBox(height: 24),
           _SubmitButton(
@@ -882,8 +1022,13 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
             _DailyLimitNotice(text: "Daily skill limit reached ($_maxSkillPerDay sessions).")
           else
             OutlinedButton.icon(
-              onPressed: () {
+              onPressed: () async {
                 hapticSelect();
+                if (_showSkillForm && _skillFormDirty) {
+                  final discard = await _confirmDiscard();
+                  if (!discard) return;
+                }
+                if (!mounted) return;
                 setState(() {
                   _showSkillForm = !_showSkillForm;
                   if (!_showSkillForm) _clearSkillForm();
@@ -910,25 +1055,49 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
             selected: _sTypes,
             label: (v) => v.label,
             // Single-select, same reasoning as the primary training chips.
-            onToggle: (v) => setState(() => _sTypes
-              ..clear()
-              ..add(v)),
+            onToggle: (v) => setState(() {
+              _sTypes..clear()..add(v);
+              _sTypeError = null;
+            }),
           ),
+          if (_sTypeError != null) _InlineFieldError(_sTypeError!),
           const SizedBox(height: 20),
-          _NumField(ctrl: _sDurCtrl, label: "Duration (minutes)"),
+          _NumField(
+            ctrl: _sDurCtrl,
+            label: "Duration (minutes)",
+            errorText: _sDurationError,
+            focusNode: _sDurFocus,
+            textInputAction: TextInputAction.next,
+            onChanged: _sDurationError == null ? null : () => setState(() => _sDurationError = null),
+            onEditingComplete: () => (showBowling ? _sBallsFocus : _sMaxHRFocus).requestFocus(),
+          ),
           if (showBowling) ...[
             const SizedBox(height: 12),
-            _NumField(ctrl: _sBallsCtrl, label: "Balls bowled"),
+            _NumField(
+              ctrl: _sBallsCtrl, label: "Balls bowled", optional: true,
+              focusNode: _sBallsFocus, textInputAction: TextInputAction.next,
+              onEditingComplete: () => _sMaxHRFocus.requestFocus(),
+            ),
           ],
           const SizedBox(height: 20),
           const _FieldLabel("RPE (rate of perceived exertion)"),
           const SizedBox(height: 4),
           _RpeSlider(value: _sRpe, onChanged: (v) => setState(() => _sRpe = v)),
           const SizedBox(height: 20),
+          const _FieldLabel("Heart rate"),
+          const SizedBox(height: 8),
           Row(children: [
-            Expanded(child: _NumField(ctrl: _sMaxHRCtrl, label: "Max HR")),
+            Expanded(child: _NumField(
+              ctrl: _sMaxHRCtrl, label: "Max HR", optional: true,
+              focusNode: _sMaxHRFocus, textInputAction: TextInputAction.next,
+              onEditingComplete: () => _sAvgHRFocus.requestFocus(),
+            )),
             const SizedBox(width: 12),
-            Expanded(child: _NumField(ctrl: _sAvgHRCtrl, label: "Avg HR")),
+            Expanded(child: _NumField(
+              ctrl: _sAvgHRCtrl, label: "Avg HR", optional: true,
+              focusNode: _sAvgHRFocus, textInputAction: TextInputAction.done,
+              onEditingComplete: () => _sAvgHRFocus.unfocus(),
+            )),
           ]),
           const SizedBox(height: 24),
           _SubmitButton(
@@ -979,6 +1148,23 @@ class _FormWell extends StatelessWidget {
       border: Border.all(color: kBorder, width: 0.6),
     ),
     child: child,
+  );
+}
+
+/// Small error line shown under a field that failed validation (chip
+/// selectors have no built-in error slot, unlike TextField's errorText).
+class _InlineFieldError extends StatelessWidget {
+  final String text;
+  const _InlineFieldError(this.text);
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 6),
+    child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      const Icon(Icons.error_outline_rounded, size: 14, color: kDanger),
+      const SizedBox(width: 6),
+      Expanded(child: Text(text, style: const TextStyle(fontSize: 12, color: kDanger))),
+    ]),
   );
 }
 
@@ -1238,16 +1424,38 @@ class _ChipSelector<T> extends StatelessWidget {
 class _NumField extends StatelessWidget {
   final TextEditingController ctrl;
   final String label;
-  const _NumField({required this.ctrl, required this.label});
+  final bool optional;
+  final String? errorText;
+  final FocusNode? focusNode;
+  final TextInputAction? textInputAction;
+  final VoidCallback? onEditingComplete;
+  final VoidCallback? onChanged;
+  const _NumField({
+    required this.ctrl,
+    required this.label,
+    this.optional = false,
+    this.errorText,
+    this.focusNode,
+    this.textInputAction,
+    this.onEditingComplete,
+    this.onChanged,
+  });
 
   @override
   Widget build(BuildContext context) {
     return TextField(
       controller: ctrl,
+      focusNode: focusNode,
       keyboardType: TextInputType.number,
+      textInputAction: textInputAction,
       inputFormatters: [FilteringTextInputFormatter.digitsOnly],
       style: const TextStyle(color: kTextPrimary, fontSize: 16),
-      decoration: InputDecoration(labelText: label),
+      onEditingComplete: onEditingComplete,
+      onChanged: onChanged == null ? null : (_) => onChanged!(),
+      decoration: InputDecoration(
+        labelText: optional ? "$label (optional)" : label,
+        errorText: errorText,
+      ),
     );
   }
 }

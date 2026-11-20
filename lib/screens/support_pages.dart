@@ -161,9 +161,6 @@ class AboutPage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    void snack(String msg) => ScaffoldMessenger.of(context)
-        .showSnackBar(SnackBar(content: Text(msg), duration: const Duration(seconds: 2)));
-
     return Scaffold(
       backgroundColor: kBg,
       appBar: _appBar('About'),
@@ -189,7 +186,16 @@ class AboutPage extends StatelessWidget {
           _Group(children: [
             _ArrowRow(label: 'Terms & conditions',    onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const TermsPage()))),
             _ArrowRow(label: 'Privacy policy',        onTap: () => Navigator.of(context).push(MaterialPageRoute(builder: (_) => const PrivacyPolicyPage()))),
-            _ArrowRow(label: 'Open source licenses',  onTap: () => snack('Opening licenses…')),
+            _ArrowRow(
+              label: 'Open source licenses',
+              // Flutter's own license browser — already inherits this app's
+              // theme, since it's just another route on the same Navigator.
+              onTap: () => showLicensePage(
+                context: context,
+                applicationName: 'SolidCore',
+                applicationVersion: '1.0.0 (build 1042)',
+              ),
+            ),
           ]),
           const SizedBox(height: 32),
 

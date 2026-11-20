@@ -279,6 +279,8 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
   final _hipCtrl     = TextEditingController();
 
   _BCA? _result;
+  DateTime? _resultDate;
+  Map<String, dynamic>? _resultEntry; // raw stored inputs behind _result
   String? _error;
 
   // ── Persistence / 2-week gate ──────────────────────────────────────────────
@@ -303,6 +305,8 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
       _locked        = locked;
       _nextAvailable = next;
       _result        = history.isNotEmpty ? _bcaFromEntry(history.last) : null;
+      _resultEntry   = history.isNotEmpty ? history.last : null;
+      _resultDate    = history.isNotEmpty ? DateTime.tryParse(history.last['date'] as String? ?? '') : null;
       _loading       = false;
     });
     // Push any locally-stored readings that haven't reached the backend yet.
@@ -407,12 +411,20 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
     );
 
     if (result == null) {
-      setState(() { _error = 'Invalid measurements — abdomen must be greater than neck circumference.'; });
+      setState(() {
+        // _compute rejects when the log-formula's input would be non-positive —
+        // (abdomen − neck) for men, (abdomen + hip − neck) for women. Same
+        // check as before; only the wording now matches which one applies.
+        _error = _isMale
+            ? 'Invalid measurements — abdomen must be greater than neck circumference.'
+            : 'Invalid measurements — abdomen plus hip must be greater than neck circumference.';
+      });
       return;
     }
 
+    final now = DateTime.now();
     final entry = {
-      'date':    DateTime.now().toIso8601String(),
+      'date':    now.toIso8601String(),
       'isMale':  _isMale,
       'weight':  weight,
       'height':  height,
@@ -426,7 +438,7 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
     // Uploading here as well raced that backfill and stored every reading twice.
 
     if (!mounted) return;
-    setState(() { _result = result; _error = null; });
+    setState(() { _result = result; _resultDate = now; _resultEntry = entry; _error = null; });
     FocusScope.of(context).unfocus();
     await _loadHistory();
   }
@@ -466,6 +478,10 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
               ),
             ],
             if (_result != null) ...[
+              const SizedBox(height: 24),
+              _buildSummaryHeader(_result!),
+              const SizedBox(height: 16),
+              _buildMeasurementInputs(_resultEntry, isMale: _result!.isMale),
               const SizedBox(height: 28),
               _buildStructuralTable(_result!),
               const SizedBox(height: 16),
@@ -712,6 +728,104 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
         hintText: hint,
       ),
     );
+
+  // ── Assessment Summary ──────────────────────────────────────────────────────
+  // The one thing missing before: every other value below sits inside cards,
+  // but there was no single "here's the headline result, and when it's from"
+  // line at the top — and no visible "Estimated" label outside the one-time
+  // consent dialog and the methodology sheet. This adds both, using the same
+  // _gradeBF() the rest of the screen already calls.
+
+  Widget _buildSummaryHeader(_BCA r) {
+    final grade = _gradeBF(r.bfPercent, r.isMale);
+    return _panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            const Expanded(
+              child: Text('BODY COMPOSITION',
+                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
+            ),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+              decoration: BoxDecoration(color: kCardAlt, borderRadius: BorderRadius.circular(6)),
+              child: const Text('ESTIMATE',
+                  style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: 0.6, color: kTextSecondary)),
+            ),
+          ]),
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Flexible(
+                child: Text.rich(
+                  TextSpan(children: [
+                    TextSpan(text: r.bfPercent.toStringAsFixed(1),
+                        style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w700, color: kAccent,
+                            letterSpacing: -1.2, height: 1, fontFeatures: _tabular)),
+                    const TextSpan(text: '%', style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: kTextSecondary)),
+                  ]),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Row(children: [
+            Container(width: 7, height: 7, decoration: BoxDecoration(color: grade.color, shape: BoxShape.circle)),
+            const SizedBox(width: 6),
+            Expanded(child: Text(grade.label,
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kTextPrimary))),
+          ]),
+          const SizedBox(height: 2),
+          Text(
+            'Estimated body fat · ${_resultDate == null ? "" : "${_fmtDate(_resultDate!)} · "}'
+            'U.S. Navy circumference method — not a clinical measurement.',
+            style: const TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.35),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// A plain, clearly-labelled list of the raw measurements behind this
+  /// result — the "structured measurement map" direction from the brief,
+  /// deliberately not a body silhouette: every value here is read straight
+  /// back from the stored entry, nothing illustrative or distorted.
+  Widget _buildMeasurementInputs(Map<String, dynamic>? entry, {required bool isMale}) {
+    if (entry == null) return const SizedBox.shrink();
+    double? asNum(dynamic v) => v is num ? v.toDouble() : null;
+    final rows = <(String, double?, String)>[
+      ('Weight', asNum(entry['weight']), 'kg'),
+      ('Height', asNum(entry['height']), 'cm'),
+      ('Neck', asNum(entry['neck']), 'cm'),
+      ('Abdomen', asNum(entry['abdomen']), 'cm'),
+      if (!isMale) ('Hip', asNum(entry['hip']), 'cm'),
+    ];
+    return _card(
+      title: 'Measurement inputs',
+      child: Column(
+        children: [
+          for (int i = 0; i < rows.length; i++) ...[
+            if (i > 0) const Divider(height: 0.6),
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 8),
+              child: Row(children: [
+                Expanded(child: Text(rows[i].$1, style: const TextStyle(fontSize: 14, color: kTextSecondary))),
+                Text(
+                  rows[i].$2 == null ? '—' : '${rows[i].$2!.toStringAsFixed(1)} ${rows[i].$3}',
+                  style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kTextPrimary, fontFeatures: _tabular),
+                ),
+              ]),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
 
   // ── Structural Layer Table ─────────────────────────────────────────────────
 

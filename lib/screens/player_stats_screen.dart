@@ -5,6 +5,7 @@ import '../api_service.dart';
 import '../services/dashboard_metrics.dart';
 import '../services/sleep_metrics.dart';
 import '../widgets/common_widgets.dart';
+import '../widgets/precision_luxe.dart';
 import 'workload_monitor_screen.dart';
 import '../services/entitlements.dart';
 import '../widgets/feature_gate.dart';
@@ -32,6 +33,7 @@ class PlayerStatsScreen extends StatefulWidget {
 class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin {
   String _athleteLabel = 'Athlete';
   String _range   = '28d';
+  bool _showBreakdown = false; // Training/Skill panels collapsed by default
   AthleteMetrics? _metrics; // null while the initial load is in flight
   late final TabController _tabs;
 
@@ -130,45 +132,155 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          _performanceHeadline(),
+          const SizedBox(height: 20),
+
+          const SectionHeader('Workload & ACWR'),
+          const SizedBox(height: 4),
+          const Text(
+            'A concise summary — tap any card for the full Workload breakdown, '
+            'including load history, Z-score trend and the session log.',
+            style: TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.3),
+          ),
+          const SizedBox(height: 12),
           _rangeBar(),
           const SizedBox(height: 16),
-          _acwrPanel('Training workload', _trainData, kSky),
-          const SizedBox(height: 12),
-          _acwrPanel('Skill workload',    _skillData, kSuccess),
-          const SizedBox(height: 12),
-          _acwrPanel('Daily total',       _totalData, kViolet),
-          const SizedBox(height: 28),
-
-          const SectionHeader('Load vs exertion'),
-          const SizedBox(height: 8),
-          _loadExertionPanel('Training load vs exertion', _trainData, kSky),
-          const SizedBox(height: 12),
-          _loadExertionPanel('Skill load vs exertion',    _skillData, kSuccess),
-          const SizedBox(height: 12),
-          _loadExertionPanel('Daily load vs exertion',    _totalData, kViolet),
+          _acwrPanel('Daily total', _totalData, kViolet),
+          const SizedBox(height: 14),
+          _breakdownToggle(),
+          if (_showBreakdown) ...[
+            const SizedBox(height: 14),
+            _acwrPanel('Training workload', _trainData, kSky),
+            const SizedBox(height: 12),
+            _acwrPanel('Skill workload', _skillData, kSuccess),
+          ],
         ],
       ),
     );
   }
 
-  Widget _loadExertionPanel(String title, List<_WP> data, Color color) {
-    if (data.isEmpty) return const SizedBox.shrink();
-    return _panel(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-      _seriesTitle(title, color),
-      const SizedBox(height: 8),
-      Wrap(spacing: 16, runSpacing: 6, children: [
-        _ldot(color,             'Load'),
-        _ldot(Colors.pinkAccent, 'Exertion'),
-      ]),
-      const SizedBox(height: 12),
-      SizedBox(
-        height: 130,
-        child: CustomPaint(
-          painter: _LoadExertionPainter(data: data, barColor: color),
-          size: Size.infinite,
+  /// Progressive disclosure (Task 3): the daily-total ACWR + load/exertion
+  /// pair covers what most visits need; Training/Skill breakdowns are the
+  /// same real data, just tucked behind this toggle instead of always
+  /// consuming six full-height cards of scroll.
+  Widget _breakdownToggle() {
+    return Semantics(
+      button: true,
+      label: _showBreakdown ? 'Hide training and skill breakdown' : 'Show training and skill breakdown',
+      excludeSemantics: true,
+      child: InkWell(
+        borderRadius: BorderRadius.circular(kRadiusSm),
+        onTap: () { hapticSelect(); setState(() => _showBreakdown = !_showBreakdown); },
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 10),
+          child: Row(
+            children: [
+              Text(
+                _showBreakdown ? 'Hide training & skill breakdown' : 'Show training & skill breakdown',
+                style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kAccent),
+              ),
+              const SizedBox(width: 4),
+              AnimatedRotation(
+                turns: _showBreakdown ? 0.5 : 0,
+                duration: const Duration(milliseconds: 180),
+                child: const Icon(Icons.expand_more_rounded, size: 20, color: kAccent),
+              ),
+            ],
+          ),
         ),
       ),
-    ]));
+    );
+  }
+
+  /// Headline KPI block: Overall performance (today's performancePct, same
+  /// formula/value the Home screen shows) with a shape-based trend arrow,
+  /// Readiness/Recovery and Exertion as secondary stats (same HomeMetrics
+  /// fields Home uses — "Readiness" and "Recovery" are the same underlying
+  /// metric in this app's data model, not two separate calculations), and a
+  /// compact historical trend line built from the already-computed
+  /// performanceTrend series. No new metric or threshold is introduced here.
+  Widget _performanceHeadline() {
+    final home = _m.homeMetrics();
+    final trend = home.performanceTrend;
+    final recoverySlice = _wellData.length > trend.length
+        ? _wellData.sublist(_wellData.length - trend.length)
+        : _wellData;
+    final trendLabels = recoverySlice.length == trend.length
+        ? recoverySlice.map((r) => r.d).toList()
+        : const <String>[];
+
+    bool? trendUp;
+    if (trend.length >= 2) {
+      final d = trend.last - trend[trend.length - 2];
+      if (d.abs() >= 1) trendUp = d > 0;
+    }
+
+    return _panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('OVERALL PERFORMANCE',
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
+          const SizedBox(height: 4),
+          const Text(
+            "Compares today's training exertion with your readiness — not a fitness score. "
+            'A rest day can score low here even with strong readiness.',
+            style: TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.35),
+          ),
+          const SizedBox(height: 10),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Flexible(
+                child: Text.rich(
+                  TextSpan(children: [
+                    TextSpan(
+                      text: '${(home.performancePct * 100).round()}',
+                      style: const TextStyle(fontSize: 44, fontWeight: FontWeight.w700, color: kAccent,
+                          letterSpacing: -1.4, height: 1, fontFeatures: _kTabular),
+                    ),
+                    const TextSpan(text: '%', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600, color: kTextSecondary)),
+                  ]),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (trendUp != null) ...[
+                const SizedBox(width: 8),
+                Padding(padding: const EdgeInsets.only(bottom: 6), child: TrendArrow(up: trendUp)),
+              ],
+            ],
+          ),
+          const SizedBox(height: 18),
+          Row(
+            children: [
+              Expanded(
+                child: StatTile(
+                  label: 'READINESS / RECOVERY',
+                  value: (home.recoveryPct * 100).round().toString(),
+                  unit: '%',
+                ),
+              ),
+              Expanded(
+                child: StatTile(
+                  label: 'EXERTION',
+                  value: home.todayExertion.toStringAsFixed(1),
+                  unit: '/10',
+                ),
+              ),
+            ],
+          ),
+          if (trend.length >= 2) ...[
+            const SizedBox(height: 20),
+            Text('Training trend · last ${trend.length} check-ins',
+                style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: kTextSecondary)),
+            const SizedBox(height: 8),
+            MiniTrendChart(values: trend, labels: trendLabels, color: kAccent, height: 70),
+          ],
+        ],
+      ),
+    );
   }
 
   Widget _acwrPanel(String title, List<_WP> data, Color color) {
@@ -176,41 +288,46 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
     final last   = data.last;
     final zColor = _acwrColor(last.acwr);
     final zLabel = _acwrZone(last.acwr);
-    return Semantics(
-      button: true,
-      hint: 'Opens workload monitor',
-      child: _panel(
-        onTap: () => FeatureGate.push(context, FeatureKeys.workloadMonitoring,
-            () => const WorkloadMonitorScreen()),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            Expanded(child: _seriesTitle(title, color)),
-            const Icon(Icons.chevron_right_rounded, size: 20, color: kTextMuted),
-          ]),
-          const SizedBox(height: 10),
-          Row(children: [
-            Text.rich(TextSpan(children: [
-              TextSpan(text: last.acwr.toStringAsFixed(2), style: _kHeroValue),
-              const TextSpan(text: '  ACWR', style: _kUnit),
-            ])),
-            const Spacer(),
-            _StatusDot(color: zColor, label: zLabel),
-          ]),
-          const SizedBox(height: 14),
-          SizedBox(
-            height: 92,
-            child: CustomPaint(
-              painter: _AcwrSparkPainter(data: data, color: color),
-              size: Size.infinite,
+    return _panel(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Row(children: [
+          Expanded(child: _seriesTitle(title, color)),
+          Semantics(
+            button: true,
+            label: 'Opens workload monitor',
+            excludeSemantics: true,
+            child: InkWell(
+              borderRadius: BorderRadius.circular(16),
+              onTap: () { hapticSelect(); FeatureGate.push(context, FeatureKeys.workloadMonitoring, () => const WorkloadMonitorScreen()); },
+              child: const Padding(
+                padding: EdgeInsets.all(4),
+                child: Icon(Icons.chevron_right_rounded, size: 20, color: kTextMuted),
+              ),
             ),
           ),
-          const SizedBox(height: 14),
-          Row(children: [
-            Expanded(child: _statPill('Load', last.load > 0 ? last.load.toStringAsFixed(0) : '—')),
-            Expanded(child: _statPill('Exertion', last.exertion.toStringAsFixed(1))),
-          ]),
         ]),
-      ),
+        const SizedBox(height: 10),
+        Row(children: [
+          Text.rich(TextSpan(children: [
+            TextSpan(text: last.acwr.toStringAsFixed(2), style: _kHeroValue),
+            const TextSpan(text: '  ACWR', style: _kUnit),
+          ])),
+          const Spacer(),
+          _StatusDot(color: zColor, label: zLabel),
+        ]),
+        const SizedBox(height: 4),
+        const Text(
+          'Ratio of recent to rolling-average load · 0.8–1.3 sweet spot, 1.3–1.5 caution, above danger',
+          style: TextStyle(fontSize: 11.5, color: kTextSecondary, height: 1.3),
+        ),
+        const SizedBox(height: 12),
+        _AcwrSparkChart(data: data, color: color),
+        const SizedBox(height: 14),
+        Row(children: [
+          Expanded(child: _statPill('Load', last.load > 0 ? last.load.toStringAsFixed(0) : '—')),
+          Expanded(child: _statPill('Exertion', last.exertion.toStringAsFixed(1))),
+        ]),
+      ]),
     );
   }
 
@@ -228,53 +345,12 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
     final last7  = well.sublist(max(0, well.length - 7));
     final avgPct = last7.map((r) => r.readinessPct).reduce((a, b) => a + b) / last7.length;
     final todayR = well.last.readinessPct;
-    final rColor = todayR >= 0.60 ? kAccent : todayR >= 0.35 ? kWarn : kDanger;
 
     return SingleChildScrollView(
       physics: const BouncingScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(kGutter, 16, kGutter, 32),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        // Readiness score card
-        _panel(child: Row(children: [
-          Semantics(
-            label: 'Readiness ${(avgPct * 100).round()} percent',
-            excludeSemantics: true,
-            child: SizedBox(
-              width: 88, height: 88,
-              child: Stack(alignment: Alignment.center, children: [
-                CustomPaint(
-                  painter: _ReadinessRingPainter(pct: avgPct, color: rColor),
-                  size: const Size(88, 88),
-                ),
-                Text.rich(TextSpan(children: [
-                  TextSpan(
-                    text: '${(avgPct * 100).round()}',
-                    style: const TextStyle(fontSize: 24, fontWeight: FontWeight.w700, color: kTextPrimary,
-                        letterSpacing: -0.8, height: 1),
-                  ),
-                  const TextSpan(text: '%', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: kTextSecondary)),
-                ])),
-              ]),
-            ),
-          ),
-          const SizedBox(width: 16),
-          Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            const Text('Readiness score', style: _kLabel),
-            const SizedBox(height: 4),
-            Text(_readinessLabel(avgPct),
-                style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.4)),
-            const SizedBox(height: 2),
-            Text('7-day avg · Today ${(todayR * 100).round()}%',
-                style: const TextStyle(fontSize: 13, color: kTextSecondary)),
-            const SizedBox(height: 10),
-            Wrap(spacing: 12, runSpacing: 6, children: [
-              _microBadge('Sleep',    well.last.sleep),
-              _microBadge('Wellness', well.last.wellness),
-              _microBadge('Soreness', well.last.soreness),
-              _microBadge('Fatigue',  well.last.fatigue),
-            ]),
-          ])),
-        ])),
+        _recoveryHeadline(avgPct, todayR, well),
         const SizedBox(height: 12),
 
         // Cumulative recovery score (PDF: total of 4 metrics, lines at 8 & 13)
@@ -283,43 +359,137 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
         _cumulativeScorePanel(well.sublist(max(0, well.length - 14))),
         const SizedBox(height: 12),
 
-        // Sleep summary (efficiency, debt, overall summary)
+        // Sleep summary (efficiency, debt, overall summary, 7-night trend)
         _sleepData.isEmpty ? _noSleepNote() : _sleepSummaryPanel(_sleepData),
         const SizedBox(height: 12),
 
-        _metricBars('Sleep quality',   well.map((r) => r.sleep).toList(),    kSleep,  well.map((r) => r.d).toList()),
-        const SizedBox(height: 12),
-        _metricBars('Wellness',        well.map((r) => r.wellness).toList(), kAccent, well.map((r) => r.d).toList()),
-        const SizedBox(height: 12),
-        _metricBars('Muscle soreness', well.map((r) => r.soreness).toList(), kWarn,   well.map((r) => r.d).toList()),
-        const SizedBox(height: 12),
-        _metricBars('Fatigue',         well.map((r) => r.fatigue).toList(),  kDanger, well.map((r) => r.d).toList()),
+        _dailyMetricsPanel(well),
       ]),
     );
   }
 
-  Widget _metricBars(String title, List<int> values, Color color, List<String> dates) {
+  /// Headline: 7-day average readiness (same formula/thresholds as before —
+  /// no ring. Precision Luxe already moved Home off circular gauges; Recovery
+  /// follows the same number-led language rather than adding a third shape.
+  /// The trend arrow is a genuine comparison (today vs. the 7-day average
+  /// backing the headline), not an invented metric.
+  Widget _recoveryHeadline(double avgPct, double todayR, List<_RP> well) {
+    final delta = todayR - avgPct;
+    final trendUp = delta.abs() < 0.02 ? null : delta > 0;
+    return _panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text('RECOVERY',
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
+          const SizedBox(height: 8),
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.baseline,
+            textBaseline: TextBaseline.alphabetic,
+            children: [
+              Flexible(
+                child: Text.rich(
+                  TextSpan(children: [
+                    TextSpan(
+                      text: '${(avgPct * 100).round()}',
+                      style: const TextStyle(fontSize: 44, fontWeight: FontWeight.w700, color: kViolet,
+                          letterSpacing: -1.4, height: 1, fontFeatures: _kTabular),
+                    ),
+                    const TextSpan(text: '%', style: TextStyle(fontSize: 18, fontWeight: FontWeight.w600, color: kTextSecondary)),
+                  ]),
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+              if (trendUp != null) ...[
+                const SizedBox(width: 8),
+                Padding(padding: const EdgeInsets.only(bottom: 6), child: TrendArrow(up: trendUp)),
+              ],
+            ],
+          ),
+          const SizedBox(height: 6),
+          Text(_readinessLabel(avgPct),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: kTextPrimary, letterSpacing: -0.2)),
+          const SizedBox(height: 2),
+          Text('7-day average · today ${(todayR * 100).round()}%',
+              style: const TextStyle(fontSize: 13, color: kTextSecondary)),
+          const SizedBox(height: 14),
+          Wrap(spacing: 12, runSpacing: 6, children: [
+            _microBadge('Sleep',    well.last.sleep),
+            _microBadge('Wellness', well.last.wellness),
+            _microBadge('Soreness', well.last.soreness),
+            _microBadge('Fatigue',  well.last.fatigue),
+          ]),
+        ],
+      ),
+    );
+  }
+
+  /// Compact: all four 1–5 wellness metrics in one card, each a slim 7-day
+  /// severity bar row, instead of four separate full-height panels.
+  Widget _dailyMetricsPanel(List<_RP> well) {
+    final dates = well.map((r) => r.d).toList();
+    final last7d = dates.sublist(max(0, dates.length - 7));
+    final metrics = <(String, List<int>, Color)>[
+      ('Sleep quality',   well.map((r) => r.sleep).toList(),    kSleep),
+      ('Wellness',        well.map((r) => r.wellness).toList(), kAccent),
+      ('Muscle soreness', well.map((r) => r.soreness).toList(), kWarn),
+      ('Fatigue',         well.map((r) => r.fatigue).toList(),  kDanger),
+    ];
+    return _panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _cardTitle('Daily wellness metrics'),
+          const SizedBox(height: 2),
+          Text(
+            '1 = excellent, 5 = poor · last 7 check-ins'
+            '${last7d.length >= 2 ? ' (${_shortDate(last7d.first)} – ${_shortDate(last7d.last)})' : ''}',
+            style: const TextStyle(fontSize: 12.5, color: kTextSecondary),
+          ),
+          for (int i = 0; i < metrics.length; i++) ...[
+            SizedBox(height: i == 0 ? 10 : 8),
+            if (i > 0) ...[
+              const Divider(height: 0.6, thickness: 0.6, color: kBorder),
+              const SizedBox(height: 8),
+            ],
+            _metricBarsRow(metrics[i].$1, metrics[i].$2, metrics[i].$3, dates),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _metricBarsRow(String title, List<int> values, Color color, List<String> dates) {
     final last7v = values.sublist(max(0, values.length - 7));
     final last7d = dates.sublist(max(0, dates.length - 7));
     final cur    = last7v.last;
     final col    = cur <= 2 ? kAccent : cur == 3 ? kWarn : kDanger;
-    return _panel(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+    // Bare day number ("08"), except right after a month boundary ("08 Nov")
+    // — unambiguous without crowding every one of the 7 narrow bar labels.
+    final barLabels = <String>[];
+    String? prevMonth;
+    for (final d in last7d) {
+      final parts = d.split('/');
+      final month = parts.length == 2 ? parts[1] : null;
+      barLabels.add(month != prevMonth ? _shortDate(d) : parts[0]);
+      prevMonth = month;
+    }
+    return Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
         Expanded(child: _seriesTitle(title, color)),
         const SizedBox(width: 8),
         _StatusDot(color: col, label: '$cur — ${_ratingLabel(cur)}'),
       ]),
-      const SizedBox(height: 12),
+      const SizedBox(height: 8),
       SizedBox(
-        // Bars get 68px of height (top 16 for the value labels, bottom 20 for
-        // the day labels), so one point of score is worth ~15px of bar.
-        height: 104,
+        height: 80,
         child: CustomPaint(
-          painter: _MetricBarsPainter(values: last7v, labels: last7d, color: color),
+          painter: _MetricBarsPainter(values: last7v, labels: barLabels, color: color),
           size: Size.infinite,
         ),
       ),
-    ]));
+    ]);
   }
 
   // ── Cumulative Recovery Score Panel ─────────────────────────────────────────
@@ -344,19 +514,16 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
       const Text('Total of Sleep + Wellness + Soreness + Fatigue',
           style: TextStyle(fontSize: 13, color: kTextSecondary)),
       const SizedBox(height: 14),
-      SizedBox(
-        height: 150,
-        child: CustomPaint(
-          painter: _CumulativeScorePainter(totals: totals, dates: well.map((r) => r.d).toList()),
-          size: Size.infinite,
-        ),
-      ),
+      _CumulativeScoreChart(totals: totals, dates: well.map((r) => r.d).toList()),
       const SizedBox(height: 10),
       Wrap(spacing: 14, runSpacing: 6, children: [
         _ldot(kAccent, '≤ 8 Optimal'),
         _ldot(kWarn,   '8–13 Caution'),
         _ldot(kDanger, '> 13 Risk'),
       ]),
+      const SizedBox(height: 6),
+      const Text('Tap a point to inspect that day',
+          style: TextStyle(fontSize: 11.5, color: kTextSecondary)),
     ]));
   }
 
@@ -378,13 +545,24 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
         ? kAccent
         : debt <= 60 ? kWarn : kDanger;
 
+    // Branches reuse effCol/debtCol — the same classification already shown
+    // next to Efficiency/Sleep debt above — rather than adding a second,
+    // separate set of thresholds just for the sentence. That keeps the text
+    // honest about which of the two is actually the issue: the old single
+    // "adequate but inconsistent" catch-all could tell someone to "lift
+    // efficiency" even when efficiency was already in the good band and only
+    // debt wasn't, which the data didn't support.
     final summary = avgMins == null
         ? 'Log 7 nights of sleep to unlock your rolling 7-day average and sleep debt.'
-        : effPct >= 85 && (debt ?? 0) <= 30
+        : effCol == kAccent && debtCol == kAccent
             ? 'Sleep is restorative — efficiency is high and last night held the weekly average. Maintain current routine.'
-            : (debt ?? 0) > 60
+            : debtCol == kDanger
                 ? 'Last night fell more than an hour below the 7-day average. Prioritise an earlier bedtime tonight and a recovery nap.'
-                : 'Sleep is adequate but inconsistent. Aim for steadier bedtimes to lift efficiency and clear debt.';
+                : effCol == kAccent
+                    ? "Efficiency is solid — last night ran a little behind your 7-day average. Tonight's duration is what to watch, not efficiency."
+                    : debtCol == kAccent
+                        ? 'Sleep duration is on track; efficiency has room to improve — fewer disturbances or a steadier wind-down may help.'
+                        : 'Sleep is adequate but inconsistent. Aim for steadier bedtimes to lift efficiency and clear debt.';
 
     return _panel(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
       Row(children: [
@@ -415,6 +593,22 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
           status: avgMins == null ? null : debtCol,
         )),
       ]),
+      if (sleep.length >= 2) ...[
+        const SizedBox(height: 18),
+        // "Logged" nights, not "last 7 nights" — AthleteMetrics.sleep only
+        // contains nights with bed/wake times actually recorded, so these 7
+        // entries can span more calendar days than 7 when a night was
+        // missed; the label says so rather than implying consecutive nights.
+        const Text('Sleep duration · last 7 logged nights',
+            style: TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: kTextSecondary, letterSpacing: 0.3)),
+        const SizedBox(height: 8),
+        MiniTrendChart(
+          values: sleep.sublist(max(0, sleep.length - 7)).map((n) => n.sleepHours).toList(),
+          labels: sleep.sublist(max(0, sleep.length - 7)).map((n) => _shortDate(n.d)).toList(),
+          color: kSleep,
+          height: 56,
+        ),
+      ],
       const SizedBox(height: 16),
       const Divider(height: 0.6, thickness: 0.6, color: kBorder),
       const SizedBox(height: 14),
@@ -462,6 +656,16 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
     final skill = _m.skill.last;
     final total = _m.total.last;
     final well  = _m.recovery.isEmpty ? null : _m.recovery.last;
+    final sleep = _sleepData.isEmpty ? null : _sleepData.last;
+
+    // recovery/sleep are sparse lists (only logged days exist at all), unlike
+    // train/skill/total which are zero-padded through today — so these are
+    // the only two categories where "is this actually from today" can be
+    // verified at all. See Step 10 report for why Training/Skill/Body
+    // composition are not given the same completed/not-logged treatment.
+    final wellnessToday = well != null && well.d == total.d;
+    final sleepToday    = sleep != null && sleep.d == total.d;
+
     final readyCol = well == null
         ? kTextMuted
         : well.readinessPct >= 0.6 ? kAccent
@@ -472,115 +676,259 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
       physics: const BouncingScrollPhysics(),
       padding: const EdgeInsets.fromLTRB(kGutter, 16, kGutter, 32),
       child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-        // Date header
-        const Text("Today's summary", style: _kLabel),
-        const SizedBox(height: 2),
-        Semantics(
-          header: true,
-          child: Text(_fmtLongDate(total.date),
-              style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.4)),
+        _todayOverview(total, train, skill, wellnessToday, sleepToday),
+        const SizedBox(height: 20),
+
+        const SectionHeader('Training & skill activity'),
+        const SizedBox(height: 8),
+        _panel(
+          child: Column(children: [
+            _todayActivityRow('Training', train, kSky),
+            const Divider(height: 0.6, thickness: 0.6, color: kBorder),
+            _todayActivityRow('Skill', skill, kSuccess),
+            const Divider(height: 0.6, thickness: 0.6, color: kBorder),
+            _todayActivityRow('Daily total', total, kViolet),
+          ]),
         ),
-        const SizedBox(height: 16),
+        const SizedBox(height: 20),
 
-        // Exertion arc trio
-        Row(children: [
-          Expanded(child: _exertionArc('Training', train.exertion, kSky)),
-          const SizedBox(width: 10),
-          Expanded(child: _exertionArc('Skill',    skill.exertion, kSuccess)),
-          const SizedBox(width: 10),
-          Expanded(child: _exertionArc('Total',    total.exertion, kViolet)),
-        ]),
-        const SizedBox(height: 12),
+        const SectionHeader('Daily workload breakdown'),
+        const SizedBox(height: 8),
+        _workloadBreakdown(train, skill, total),
+        const SizedBox(height: 20),
 
-        // Session cards
-        _sessionCard('Training',    train, kSky),
-        const SizedBox(height: 10),
-        _sessionCard('Skill',       skill, kSuccess),
-        const SizedBox(height: 10),
-        _sessionCard('Daily total', total, kViolet),
-        const SizedBox(height: 12),
-
-        // Readiness today
-        well == null
-            ? _panel(child: const Row(children: [
-                Icon(Icons.favorite_outline_rounded, size: 20, color: kTextSecondary),
-                SizedBox(width: 12),
-                Expanded(child: Text(
-                    'No wellness check-in yet — complete one to see readiness here.',
-                    style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4))),
-              ]))
-            : _panel(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-                Row(children: [
-                  Expanded(child: _cardTitle("Today's readiness")),
-                  _dot(readyCol),
-                  const SizedBox(width: 6),
-                  Text('${(well.readinessPct * 100).round()}%',
-                      style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: kTextPrimary,
-                          letterSpacing: -0.3, fontFeatures: _kTabular)),
-                ]),
-                const SizedBox(height: 16),
-                Row(children: [
-                  Expanded(child: _readyBadge('Sleep',    well.sleep)),
-                  Expanded(child: _readyBadge('Wellness', well.wellness)),
-                  Expanded(child: _readyBadge('Soreness', well.soreness)),
-                  Expanded(child: _readyBadge('Fatigue',  well.fatigue)),
-                ]),
-              ])),
+        const SectionHeader('Wellness & recovery'),
+        const SizedBox(height: 8),
+        _todayWellnessPanel(well, sleep, wellnessToday, sleepToday, readyCol),
       ]),
     );
   }
 
-  Widget _exertionArc(String label, double exertion, Color color) {
-    return Semantics(
-      label: '$label exertion ${exertion.toStringAsFixed(1)} out of 10',
-      excludeSemantics: true,
-      child: Container(
-        padding: const EdgeInsets.fromLTRB(10, 14, 10, 12),
-        decoration: BoxDecoration(
-          color: kCard,
-          borderRadius: BorderRadius.circular(kRadiusSm),
-          border: Border.all(color: kBorder, width: 0.6),
-        ),
-        child: Column(children: [
-          AspectRatio(
-            aspectRatio: 1.0,
-            child: CustomPaint(
-              painter: _ExertionArcPainter(exertion: exertion, color: color),
-              size: Size.infinite,
-            ),
+  /// Daily overview: date, the one genuinely new headline this tab needs
+  /// (today's raw AU load — Home shows percentages/0-10 scales, never the
+  /// raw workload number), compact secondary stats, and real logging status
+  /// for the two categories that can actually be verified (see _todayTab).
+  Widget _todayOverview(_WP total, _WP train, _WP skill, bool wellnessToday, bool sleepToday) {
+    return _panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Text("TODAY'S OVERVIEW",
+              style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
+          const SizedBox(height: 4),
+          Semantics(
+            header: true,
+            child: Text(_fmtLongDate(total.date),
+                style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.3)),
           ),
-          const SizedBox(height: 8),
-          Text(label, style: _kLabel),
-        ]),
+          const SizedBox(height: 16),
+          Text.rich(TextSpan(children: [
+            TextSpan(
+              text: total.load > 0 ? total.load.toStringAsFixed(0) : '0',
+              style: const TextStyle(fontSize: 40, fontWeight: FontWeight.w700, color: kViolet,
+                  letterSpacing: -1.2, height: 1, fontFeatures: _kTabular),
+            ),
+            const TextSpan(text: '  AU', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextSecondary)),
+          ])),
+          const SizedBox(height: 2),
+          const Text("Today's total workload", style: TextStyle(fontSize: 13, color: kTextSecondary)),
+          const SizedBox(height: 16),
+          Row(children: [
+            Expanded(child: _statPill('Training', train.load > 0 ? train.load.toStringAsFixed(0) : '0')),
+            Expanded(child: _statPill('Skill', skill.load > 0 ? skill.load.toStringAsFixed(0) : '0')),
+            Expanded(child: _statPill('Exertion', total.exertion.toStringAsFixed(1))),
+          ]),
+          const SizedBox(height: 16),
+          const Divider(height: 0.6, thickness: 0.6, color: kBorder),
+          const SizedBox(height: 12),
+          Wrap(spacing: 16, runSpacing: 8, children: [
+            _loggedChip('Wellness', wellnessToday),
+            _loggedChip('Sleep', sleepToday),
+          ]),
+        ],
       ),
     );
   }
 
-  Widget _sessionCard(String title, _WP pt, Color color) {
-    final zColor = _acwrColor(pt.acwr);
-    return _panel(child: Row(children: [
-      Expanded(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-        _seriesTitle(title, color),
-        const SizedBox(height: 8),
-        Row(children: [
-          _miniStat('Load',     pt.load > 0 ? pt.load.toStringAsFixed(0) : '—'),
-          const SizedBox(width: 16),
-          _miniStat('Exertion', pt.exertion.toStringAsFixed(1)),
-        ]),
-      ])),
-      const SizedBox(width: 12),
-      Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
-        Text.rich(TextSpan(children: [
-          TextSpan(
-            text: pt.acwr.toStringAsFixed(2),
-            style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700, color: kTextPrimary,
-                letterSpacing: -0.6, fontFeatures: _kTabular),
-          ),
-          const TextSpan(text: ' ACWR', style: TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: kTextSecondary)),
-        ])),
-        const SizedBox(height: 4),
-        _StatusDot(color: zColor, label: _acwrZone(pt.acwr)),
+  Widget _loggedChip(String label, bool logged) {
+    final color = logged ? kAccent : kTextSecondary;
+    return Semantics(
+      label: logged ? '$label logged today' : '$label not yet logged today',
+      excludeSemantics: true,
+      child: Row(mainAxisSize: MainAxisSize.min, children: [
+        Icon(logged ? Icons.check_circle_rounded : Icons.radio_button_unchecked_rounded, size: 15, color: color),
+        const SizedBox(width: 6),
+        Text(logged ? '$label logged' : '$label not yet logged',
+            style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: logged ? kTextPrimary : kTextSecondary)),
       ]),
+    );
+  }
+
+  /// Compact row: label, Load + Exertion inline, ACWR + zone at the end.
+  /// Same real fields the old session card showed — Session type, duration
+  /// and "logged time" are NOT in WorkPoint and are not fabricated here; see
+  /// the Step 10 report.
+  Widget _todayActivityRow(String title, _WP pt, Color color) {
+    final zColor = _acwrColor(pt.acwr);
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: 12),
+      child: Row(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Padding(
+          padding: const EdgeInsets.only(top: 5),
+          child: Container(width: 8, height: 8, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+        ),
+        const SizedBox(width: 10),
+        Expanded(
+          child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+            Text(title, style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary)),
+            const SizedBox(height: 4),
+            Row(children: [
+              _miniStat('Load', pt.load > 0 ? pt.load.toStringAsFixed(0) : '0'),
+              const SizedBox(width: 16),
+              _miniStat('Exertion', pt.exertion.toStringAsFixed(1)),
+            ]),
+          ]),
+        ),
+        const SizedBox(width: 12),
+        Column(crossAxisAlignment: CrossAxisAlignment.end, children: [
+          Text.rich(TextSpan(children: [
+            TextSpan(
+              text: pt.acwr.toStringAsFixed(2),
+              style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: kTextPrimary,
+                  letterSpacing: -0.3, fontFeatures: _kTabular),
+            ),
+            const TextSpan(text: ' ACWR', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w500, color: kTextSecondary)),
+          ])),
+          const SizedBox(height: 3),
+          _StatusDot(color: zColor, label: _acwrZone(pt.acwr)),
+        ]),
+      ]),
+    );
+  }
+
+  /// Original (to this app), non-misleading visualisation: three flat bars
+  /// on one shared AU scale. Only Load is shown here, because Load is the
+  /// one quantity that's genuinely additive/comparable across the three
+  /// series (Daily total = Training + Skill, by construction in
+  /// dashboard_metrics.dart) — ACWR and Exertion are per-series derived
+  /// values on different scales and are not given a shared-bar treatment.
+  Widget _workloadBreakdown(_WP train, _WP skill, _WP total) {
+    final maxLoad = [train.load, skill.load, total.load].reduce(max).clamp(1.0, double.infinity);
+    return _panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _cardTitle('Workload breakdown'),
+          const SizedBox(height: 2),
+          const Text('Training and Skill load, and how they combine into the Daily total — all in AU.',
+              style: TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.3)),
+          const SizedBox(height: 18),
+          _workloadBar('Training', train.load, maxLoad, kSky),
+          const SizedBox(height: 14),
+          _workloadBar('Skill', skill.load, maxLoad, kSuccess),
+          const SizedBox(height: 14),
+          _workloadBar('Daily total', total.load, maxLoad, kViolet),
+        ],
+      ),
+    );
+  }
+
+  Widget _workloadBar(String label, double load, double maxLoad, Color color) {
+    final frac = (load / maxLoad).clamp(0.0, 1.0);
+    return Semantics(
+      label: '$label load ${load.toStringAsFixed(0)} AU',
+      excludeSemantics: true,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(children: [
+            Expanded(child: Text(label, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: kTextSecondary))),
+            Text('${load > 0 ? load.toStringAsFixed(0) : '0'} AU',
+                style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kTextPrimary, fontFeatures: _kTabular)),
+          ]),
+          const SizedBox(height: 6),
+          ClipRRect(
+            borderRadius: BorderRadius.circular(4),
+            child: SizedBox(
+              height: 8,
+              child: Stack(children: [
+                Container(color: kBorderBright),
+                FractionallySizedBox(widthFactor: frac, child: Container(color: color)),
+              ]),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  /// Wellness/recovery, scoped to today where the data actually supports it
+  /// — falls back to the most recent check-in with an honest "from [date]"
+  /// note rather than silently relabelling older data as today's. Links to
+  /// the Recovery tab (existing TabController, no new route) instead of
+  /// duplicating its full chart set.
+  Widget _todayWellnessPanel(_RP? well, SleepNight? sleep, bool wellnessToday, bool sleepToday, Color readyCol) {
+    if (well == null) {
+      return _panel(child: const Row(children: [
+        Icon(Icons.favorite_outline_rounded, size: 20, color: kTextSecondary),
+        SizedBox(width: 12),
+        Expanded(child: Text(
+            'No wellness check-in yet — complete one to see readiness here.',
+            style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4))),
+      ]));
+    }
+    return _panel(child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Row(children: [
+        Expanded(child: _cardTitle(wellnessToday ? "Today's readiness" : 'Readiness — last check-in')),
+        _dot(readyCol),
+        const SizedBox(width: 6),
+        Text('${(well.readinessPct * 100).round()}%',
+            style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w700, color: kTextPrimary,
+                letterSpacing: -0.3, fontFeatures: _kTabular)),
+      ]),
+      if (!wellnessToday) ...[
+        const SizedBox(height: 2),
+        Text('From ${_shortDate(well.d)} — no check-in logged today yet.',
+            style: const TextStyle(fontSize: 12, color: kTextSecondary)),
+      ],
+      const SizedBox(height: 16),
+      Row(children: [
+        Expanded(child: _readyBadge('Sleep',    well.sleep)),
+        Expanded(child: _readyBadge('Wellness', well.wellness)),
+        Expanded(child: _readyBadge('Soreness', well.soreness)),
+        Expanded(child: _readyBadge('Fatigue',  well.fatigue)),
+      ]),
+      if (sleep != null) ...[
+        const SizedBox(height: 16),
+        const Divider(height: 0.6, thickness: 0.6, color: kBorder),
+        const SizedBox(height: 14),
+        Row(children: [
+          Expanded(child: _statPill('Sleep time', formatHhMm(sleep.sleepMinutes))),
+          Expanded(child: _statPill('Efficiency', '${(sleep.efficiency * 100).toStringAsFixed(0)}%')),
+        ]),
+        if (!sleepToday) ...[
+          const SizedBox(height: 6),
+          Text('Sleep from ${_shortDate(sleep.d)}.', style: const TextStyle(fontSize: 11.5, color: kTextSecondary)),
+        ],
+      ],
+      const SizedBox(height: 16),
+      Semantics(
+        button: true,
+        label: 'View full recovery analysis. Opens Recovery tab.',
+        excludeSemantics: true,
+        child: InkWell(
+          onTap: () { hapticSelect(); _tabs.animateTo(1); },
+          borderRadius: BorderRadius.circular(8),
+          child: const Padding(
+            padding: EdgeInsets.symmetric(vertical: 2),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Text('View full recovery analysis', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kViolet)),
+              SizedBox(width: 4),
+              Icon(Icons.arrow_forward_rounded, size: 14, color: kViolet),
+            ]),
+          ),
+        ),
+      ),
     ]));
   }
 
@@ -828,7 +1176,6 @@ const TextStyle _kUnit = TextStyle(fontSize: 13, fontWeight: FontWeight.w500, co
 const TextStyle _kLabel = TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: kTextSecondary);
 
 /// Chart axis / tick text.
-const TextStyle _kAxis = TextStyle(color: kTextMuted, fontSize: 11);
 
 /// Tabular figures so numbers line up.
 const List<FontFeature> _kTabular = [FontFeature.tabularFigures()];
@@ -867,6 +1214,23 @@ class _StatusDot extends StatelessWidget {
 TextPainter _layoutText(String s, TextStyle style) =>
     TextPainter(text: TextSpan(text: s, style: style), textDirection: TextDirection.ltr)..layout();
 
+const _kMonthsShort = [
+  'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+  'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+];
+
+/// Formats a WorkPoint/RecoveryPoint/SleepNight "dd/MM" label as an
+/// unambiguous "DD Mon" (e.g. "20 Oct") — display-only, parses the existing
+/// label rather than touching any date calculation.
+String _shortDate(String ddMM) {
+  final parts = ddMM.split('/');
+  if (parts.length != 2) return ddMM;
+  final day = parts[0];
+  final month = int.tryParse(parts[1]);
+  if (month == null || month < 1 || month > 12) return ddMM;
+  return '$day ${_kMonthsShort[month - 1]}';
+}
+
 /// Hairline horizontal gridline.
 final Paint _kGridPaint = Paint()..color = kBorder..strokeWidth = 0.6;
 
@@ -901,99 +1265,66 @@ Path _smoothLinePath(List<Offset> pts) {
   return path;
 }
 
-// ── Load vs Exertion Painter (smooth line = load, smooth line = exertion 0–10) ─
+// ── ACWR Sparkline (now interactive: tap a point to inspect it) ──────────────
+// Higher-contrast axis/date text than the shared _kAxis (kTextSecondary, not
+// kTextMuted — kTextMuted fails WCAG AA at this text size).
+const TextStyle _kPerfAxis = TextStyle(color: kTextSecondary, fontSize: 11);
 
-class _LoadExertionPainter extends CustomPainter {
+class _AcwrSparkChart extends StatefulWidget {
   final List<_WP> data;
-  final Color barColor;
-  _LoadExertionPainter({required this.data, required this.barColor});
+  final Color color;
+  const _AcwrSparkChart({required this.data, required this.color});
 
   @override
-  void paint(Canvas canvas, Size size) {
-    if (data.isEmpty) return;
-    final n = data.length;
-    const bPad = 20.0, tPad = 12.0;
-    final chartH = size.height - bPad - tPad;
-    final slotW = size.width / n;
-    double xAt(int i) => i * slotW + slotW / 2;
-    final maxLoad = data.fold(0.0, (p, w) => w.load > p ? w.load : p).clamp(1.0, 1e9);
-
-    // Hairline grid: top, middle, baseline
-    for (final f in [0.0, 0.5, 1.0]) {
-      final y = tPad + chartH * f;
-      canvas.drawLine(Offset(0, y), Offset(size.width, y), _kGridPaint);
-    }
-
-    double loadY(double v)  => tPad + chartH * (1 - (v / maxLoad).clamp(0, 1) * 0.82);
-    double exertY(double v) => tPad + chartH * (1 - v.clamp(0, 10) / 10.0);
-    final loadPts  = List.generate(n, (i) => Offset(xAt(i), loadY(data[i].load)));
-    final exertPts = List.generate(n, (i) => Offset(xAt(i), exertY(data[i].exertion)));
-
-    // Smooth line + flat wash = load
-    if (n >= 2) {
-      final line = _smoothLinePath(loadPts);
-      final fill = Path.from(line)
-        ..lineTo(loadPts.last.dx, size.height - bPad)
-        ..lineTo(loadPts.first.dx, size.height - bPad)
-        ..close();
-      canvas.drawPath(fill, Paint()..color = barColor.withValues(alpha: 0.10));
-      canvas.drawPath(
-        line,
-        Paint()
-          ..color = barColor
-          ..strokeWidth = 2.0
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
-      );
-    }
-    for (final p in loadPts) {
-      canvas.drawCircle(p, 2.0, Paint()..color = barColor);
-    }
-
-    // Smooth line = exertion on a fixed 0–10 scale
-    if (n >= 2) {
-      canvas.drawPath(
-        _smoothLinePath(exertPts),
-        Paint()
-          ..color = Colors.pinkAccent
-          ..strokeWidth = 2
-          ..style = PaintingStyle.stroke
-          ..strokeCap = StrokeCap.round
-          ..strokeJoin = StrokeJoin.round,
-      );
-    }
-    for (final p in exertPts) {
-      canvas.drawCircle(p, 2.0, Paint()..color = Colors.pinkAccent);
-    }
-
-    // Date labels
-    final step = (n / 5).ceil().clamp(1, n);
-    for (int i = 0; i < n; i += step) {
-      final tp = _layoutText(data[i].d.split('/')[0], _kAxis);
-      tp.paint(canvas, Offset(xAt(i) - tp.width / 2, size.height - bPad + 5));
-    }
-  }
-
-  @override
-  bool shouldRepaint(_LoadExertionPainter old) =>
-      old.data != data || old.barColor != barColor;
+  State<_AcwrSparkChart> createState() => _AcwrSparkChartState();
 }
 
-// ── ACWR Sparkline Painter ────────────────────────────────────────────────────
+class _AcwrSparkChartState extends State<_AcwrSparkChart> {
+  int? _sel;
+
+  @override
+  Widget build(BuildContext context) {
+    final n = widget.data.length;
+    return SizedBox(
+      height: 130,
+      child: n < 2
+          ? const SizedBox.shrink()
+          : LayoutBuilder(builder: (context, constraints) {
+              final w = constraints.maxWidth;
+              return GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapDown: (d) {
+                  final idx = (d.localPosition.dx / w * (n - 1)).round().clamp(0, n - 1);
+                  hapticSelect();
+                  setState(() => _sel = idx);
+                },
+                child: CustomPaint(
+                  painter: _AcwrSparkPainter(data: widget.data, color: widget.color, selected: _sel),
+                  size: Size(w, 130),
+                ),
+              );
+            }),
+    );
+  }
+}
 
 class _AcwrSparkPainter extends CustomPainter {
   final List<_WP> data;
   final Color color;
-  const _AcwrSparkPainter({required this.data, required this.color});
+  final int? selected;
+  const _AcwrSparkPainter({required this.data, required this.color, this.selected});
+
+  static const _tooltipH = 24.0, _dateLabelH = 16.0;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (data.length < 2) return;
     final n = data.length;
-    final h = size.height, w = size.width;
+    final w = size.width;
+    final plotTop = _tooltipH, plotBottom = size.height - _dateLabelH;
+    final h = plotBottom - plotTop;
     const vMin = 0.0, vMax = 2.0;
-    double yAt(double v) => h - (h - 6) * ((v - vMin) / (vMax - vMin)) - 3;
+    double yAt(double v) => plotBottom - (h - 6) * ((v - vMin) / (vMax - vMin)) - 3;
     double xAt(int i) => i * w / (n - 1);
 
     // Zone bands — a faint flat wash per zone
@@ -1014,22 +1345,23 @@ class _AcwrSparkPainter extends CustomPainter {
     final vals = data.map((p) => p.acwr.clamp(vMin, vMax)).toList();
     final pts  = List.generate(n, (i) => Offset(xAt(i), yAt(vals[i])));
 
-    // Line + flat wash
-    final line = _smoothLinePath(pts);
-    final fill = Path.from(line)..lineTo(pts.last.dx, h)..lineTo(pts.first.dx, h)..close();
-    canvas.drawPath(fill, Paint()..color = color.withValues(alpha: 0.12));
-    canvas.drawPath(line, Paint()
-      ..color = color..strokeWidth = 2
-      ..style = PaintingStyle.stroke..strokeCap = StrokeCap.round..strokeJoin = StrokeJoin.round);
+    // Solid stroke only — no area fill, matching the Home screen's chart
+    // language (flat surfaces, no gradients/washes under the line).
+    canvas.drawPath(
+      _smoothLinePath(pts),
+      Paint()
+        ..color = color..strokeWidth = 2
+        ..style = PaintingStyle.stroke..strokeCap = StrokeCap.round..strokeJoin = StrokeJoin.round,
+    );
 
     // Value tags for all three boundaries. Alternating left/right keeps 1.3
     // and 1.5 (close together) from overlapping. Drawn last, each on an
     // opaque chip, so they stay legible over the bands and the curve.
     for (final (i, (v, _)) in thresholds.indexed) {
       final onLeft = i.isEven;
-      final tp = _layoutText(v.toStringAsFixed(1), _kAxis);
+      final tp = _layoutText(v.toStringAsFixed(1), _kPerfAxis);
       final boxW = tp.width + 6;
-      final top = (yAt(v) - tp.height / 2).clamp(0.0, h - tp.height);
+      final top = (yAt(v) - tp.height / 2).clamp(plotTop, plotBottom - tp.height);
       final left = onLeft ? 2.0 : w - boxW - 2;
       canvas.drawRRect(
         RRect.fromRectAndRadius(
@@ -1039,13 +1371,48 @@ class _AcwrSparkPainter extends CustomPainter {
       tp.paint(canvas, Offset(left + 3, top));
     }
 
-    // Last point, ringed in the card colour so it reads over the line.
+    // Date axis — sparse, same convention as the load/exertion chart.
+    final step = (n / 5).ceil().clamp(1, n);
+    for (int i = 0; i < n; i += step) {
+      final tp = _layoutText(data[i].d.split('/')[0], _kPerfAxis);
+      tp.paint(canvas, Offset((xAt(i) - tp.width / 2).clamp(0.0, w - tp.width), size.height - _dateLabelH + 2));
+    }
+
+    // Every point: small ring so the series reads as discrete days, not just
+    // a continuous line; the last/selected point gets a filled marker.
+    for (int i = 0; i < n; i++) {
+      if (i == n - 1 || i == selected) continue;
+      canvas.drawCircle(pts[i], 2.2, Paint()..color = color..style = PaintingStyle.stroke..strokeWidth = 1.2);
+    }
     canvas.drawCircle(pts.last, 5.5, Paint()..color = kCard);
     canvas.drawCircle(pts.last, 4.0, Paint()..color = color);
+
+    // Selected-point tooltip, clamped against this chart's own canvas size —
+    // there is no horizontal scroller here, so canvas size == visible size,
+    // which is what keeps this tooltip from ever landing off-screen.
+    final sel = selected;
+    if (sel != null && sel != n - 1) {
+      canvas.drawCircle(pts[sel], 5.5, Paint()..color = kCard);
+      canvas.drawCircle(pts[sel], 4.0, Paint()..color = color);
+    }
+    if (sel != null) {
+      final p = data[sel];
+      final label = '${p.d} · ${p.acwr.toStringAsFixed(2)}';
+      final tp = _layoutText(label, const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: kTextPrimary));
+      const double hPad = 7.0, vPad = 4.0;
+      final double bw = tp.width + hPad * 2;
+      final double bh = tp.height + vPad * 2;
+      final double bx = (xAt(sel) - bw / 2).clamp(0.0, max(0.0, w - bw));
+      final rrect = RRect.fromRectAndRadius(Rect.fromLTWH(bx, 0.0, bw, bh), const Radius.circular(7));
+      canvas.drawRRect(rrect, Paint()..color = kSurface);
+      canvas.drawRRect(rrect, Paint()..color = kBorderBright..style = PaintingStyle.stroke..strokeWidth = 0.6);
+      tp.paint(canvas, Offset(bx + hPad, vPad));
+    }
   }
 
   @override
-  bool shouldRepaint(_AcwrSparkPainter old) => old.data != data || old.color != color;
+  bool shouldRepaint(_AcwrSparkPainter old) =>
+      old.data != data || old.color != color || old.selected != selected;
 }
 
 // ── Metric Bars Painter ───────────────────────────────────────────────────────
@@ -1065,7 +1432,7 @@ class _MetricBarsPainter extends CustomPainter {
     if (n == 0) return;
     final slotW = size.width / n;
     // Room above the bars for the value labels and below for the day labels.
-    const topPad = 16.0, bottomPad = 20.0;
+    const topPad = 13.0, bottomPad = 17.0;
     final maxBarH = size.height - topPad - bottomPad;
     final baseY   = topPad + maxBarH;
 
@@ -1098,15 +1465,16 @@ class _MetricBarsPainter extends CustomPainter {
 
       // Value above bar
       final tv = _layoutText('${values[i]}', TextStyle(
-        color: isLast ? kTextPrimary : kTextMuted,
+        color: isLast ? kTextPrimary : kTextSecondary,
         fontSize: 11,
         fontWeight: isLast ? FontWeight.w600 : FontWeight.w400,
       ));
       tv.paint(canvas, Offset(i * slotW + slotW / 2 - tv.width / 2, max(0, y - 3 - tv.height)));
 
-      // Day label
-      final td = _layoutText(labels[i].split('/')[0], _kAxis);
-      td.paint(canvas, Offset(i * slotW + slotW / 2 - td.width / 2, baseY + 5));
+      // Day label — pre-formatted by the caller (bare day number, or "DD
+      // Mon" at a month boundary so the week never reads ambiguously).
+      final td = _layoutText(labels[i], _kPerfAxis);
+      td.paint(canvas, Offset((i * slotW + slotW / 2 - td.width / 2).clamp(0.0, size.width - td.width), baseY + 5));
     }
   }
 
@@ -1114,67 +1482,64 @@ class _MetricBarsPainter extends CustomPainter {
   bool shouldRepaint(_MetricBarsPainter old) => old.values != values || old.color != color;
 }
 
-// ── Exertion Arc Painter ──────────────────────────────────────────────────────
+// ── Cumulative Score Chart (interactive: tap a point to inspect it) ──────────
 
-class _ExertionArcPainter extends CustomPainter {
-  final double exertion;
-  final Color  color;
-  const _ExertionArcPainter({required this.exertion, required this.color});
-
-  static const double _startDeg = 135.0;
-  static const double _sweepDeg = 270.0;
+class _CumulativeScoreChart extends StatefulWidget {
+  final List<int> totals;
+  final List<String> dates;
+  const _CumulativeScoreChart({required this.totals, required this.dates});
 
   @override
-  void paint(Canvas canvas, Size size) {
-    final center   = Offset(size.width / 2, size.height / 2);
-    final radius   = size.width / 2 - 6;
-    final startRad = _startDeg * pi / 180;
-    final sweepRad = _sweepDeg * pi / 180;
-    const strokeW  = 7.0;
-    final arcRect  = Rect.fromCircle(center: center, radius: radius - strokeW / 2);
-
-    // Track
-    canvas.drawArc(arcRect, startRad, sweepRad, false, Paint()
-      ..color = kBorderBright
-      ..strokeWidth = strokeW
-      ..style = PaintingStyle.stroke..strokeCap = StrokeCap.round);
-
-    // Progress (exertion maps 2→0%, 10→100%)
-    final pct = ((exertion - 2.0) / 8.0).clamp(0.0, 1.0);
-    if (pct > 0) {
-      canvas.drawArc(arcRect, startRad, sweepRad * pct, false, Paint()
-        ..color = color..strokeWidth = strokeW
-        ..style = PaintingStyle.stroke..strokeCap = StrokeCap.round);
-    }
-
-    // Value
-    final fs = size.width * 0.22;
-    final tp = _layoutText(exertion.toStringAsFixed(1),
-        TextStyle(color: kTextPrimary, fontSize: fs, fontWeight: FontWeight.w700, letterSpacing: -0.6));
-    tp.paint(canvas, center - Offset(tp.width / 2, tp.height / 2 + 3));
-
-    // "/10"
-    final tp2 = _layoutText('/10',
-        TextStyle(color: kTextSecondary, fontSize: max(11.0, fs * 0.5), fontWeight: FontWeight.w500));
-    tp2.paint(canvas, center - Offset(tp2.width / 2, tp.height / 2 + 3 - fs * 0.95));
-  }
-
-  @override
-  bool shouldRepaint(_ExertionArcPainter old) => old.exertion != exertion || old.color != color;
+  State<_CumulativeScoreChart> createState() => _CumulativeScoreChartState();
 }
 
-// ── Cumulative Score Painter ──────────────────────────────────────────────────
+class _CumulativeScoreChartState extends State<_CumulativeScoreChart> {
+  int? _sel;
+  static const _lPad = 24.0;
+
+  @override
+  Widget build(BuildContext context) {
+    final n = widget.totals.length;
+    return SizedBox(
+      height: 150,
+      child: n < 2
+          ? const SizedBox.shrink()
+          : LayoutBuilder(builder: (context, constraints) {
+              final w = constraints.maxWidth;
+              final chartW = w - _lPad;
+              return GestureDetector(
+                behavior: HitTestBehavior.opaque,
+                onTapDown: (d) {
+                  final lx = d.localPosition.dx - _lPad;
+                  if (lx < 0) return;
+                  final idx = (lx / chartW * (n - 1)).round().clamp(0, n - 1);
+                  hapticSelect();
+                  setState(() => _sel = idx);
+                },
+                child: CustomPaint(
+                  painter: _CumulativeScorePainter(totals: widget.totals, dates: widget.dates, selected: _sel),
+                  size: Size(w, 150),
+                ),
+              );
+            }),
+    );
+  }
+}
 
 class _CumulativeScorePainter extends CustomPainter {
   final List<int> totals;
   final List<String> dates;
-  const _CumulativeScorePainter({required this.totals, required this.dates});
+  final int? selected;
+  const _CumulativeScorePainter({required this.totals, required this.dates, this.selected});
+
+  static const _tooltipH = 24.0;
 
   @override
   void paint(Canvas canvas, Size size) {
     if (totals.length < 2) return;
     final n = totals.length;
-    const bPad = 20.0, tPad = 6.0, lPad = 24.0;
+    const bPad = 20.0, lPad = 24.0;
+    final tPad = _tooltipH;
     final chartH = size.height - bPad - tPad;
     final chartW = size.width - lPad;
     const vMin = 4.0, vMax = 20.0;
@@ -1198,7 +1563,7 @@ class _CumulativeScorePainter extends CustomPainter {
       final y = yAt(v);
       _drawDashedLine(canvas, Offset(lPad, y), Offset(size.width, y),
           Paint()..color = c.withValues(alpha: 0.5)..strokeWidth = 0.8);
-      final tp = _layoutText(v.toStringAsFixed(0), _kAxis);
+      final tp = _layoutText(v.toStringAsFixed(0), _kPerfAxis);
       tp.paint(canvas, Offset(lPad - 6 - tp.width, y - tp.height / 2));
     }
 
@@ -1213,50 +1578,39 @@ class _CumulativeScorePainter extends CustomPainter {
     for (int i = 0; i < n; i++) {
       final v = totals[i];
       final c = v <= 8 ? kAccent : v <= 13 ? kWarn : kDanger;
-      if (i == n - 1) canvas.drawCircle(pts[i], 5.5, Paint()..color = kCard);
-      canvas.drawCircle(pts[i], i == n - 1 ? 4.0 : 2.6, Paint()..color = c);
+      if (i == n - 1 || i == selected) canvas.drawCircle(pts[i], 5.5, Paint()..color = kCard);
+      canvas.drawCircle(pts[i], (i == n - 1 || i == selected) ? 4.0 : 2.6, Paint()..color = c);
     }
 
-    // Date labels
-    final step = max(1, n ~/ 5);
+    // Date labels — "DD Mon" needs more room per label than a bare day
+    // number did, so fewer are drawn than before to avoid them touching.
+    final step = max(1, (n / 4).ceil());
     for (int i = 0; i < n; i += step) {
-      final tp = _layoutText(dates[i].split('/')[0], _kAxis);
-      tp.paint(canvas, Offset(xAt(i) - tp.width / 2, size.height - bPad + 5));
+      final tp = _layoutText(_shortDate(dates[i]), _kPerfAxis);
+      tp.paint(canvas, Offset((xAt(i) - tp.width / 2).clamp(0.0, size.width - tp.width), size.height - bPad + 5));
+    }
+    if ((n - 1) % step != 0) {
+      final tp = _layoutText(_shortDate(dates[n - 1]), _kPerfAxis);
+      tp.paint(canvas, Offset((xAt(n - 1) - tp.width / 2).clamp(0.0, size.width - tp.width), size.height - bPad + 5));
+    }
+
+    // Selected-point tooltip — clamped against this canvas's own size; there
+    // is no horizontal scroller here, so that is always the visible viewport.
+    final sel = selected;
+    if (sel != null) {
+      final label = '${_shortDate(dates[sel])} · ${totals[sel]}/20';
+      final tp = _layoutText(label, const TextStyle(fontSize: 12, fontWeight: FontWeight.w600, color: kTextPrimary));
+      const hPad = 7.0, vPad = 4.0;
+      final double bw = tp.width + hPad * 2;
+      final double bh = tp.height + vPad * 2;
+      final double bx = (xAt(sel) - bw / 2).clamp(0.0, max(0.0, size.width - bw));
+      final rrect = RRect.fromRectAndRadius(Rect.fromLTWH(bx, 0.0, bw, bh), const Radius.circular(7));
+      canvas.drawRRect(rrect, Paint()..color = kSurface);
+      canvas.drawRRect(rrect, Paint()..color = kBorderBright..style = PaintingStyle.stroke..strokeWidth = 0.6);
+      tp.paint(canvas, Offset(bx + hPad, vPad));
     }
   }
 
   @override
-  bool shouldRepaint(_CumulativeScorePainter old) => old.totals != totals;
-}
-
-// ── Readiness Ring Painter ────────────────────────────────────────────────────
-
-class _ReadinessRingPainter extends CustomPainter {
-  final double pct;
-  final Color  color;
-  const _ReadinessRingPainter({required this.pct, required this.color});
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    final center  = size.center(Offset.zero);
-    const strokeW = 7.0;
-    final radius  = size.width / 2 - strokeW / 2 - 2;
-
-    canvas.drawCircle(center, radius, Paint()
-      ..color = kBorderBright
-      ..style = PaintingStyle.stroke..strokeWidth = strokeW);
-
-    if (pct > 0) {
-      canvas.drawArc(
-        Rect.fromCircle(center: center, radius: radius),
-        -pi / 2, 2 * pi * pct.clamp(0.0, 1.0), false,
-        Paint()
-          ..color = color..strokeWidth = strokeW
-          ..style = PaintingStyle.stroke..strokeCap = StrokeCap.round,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(_ReadinessRingPainter old) => old.pct != pct || old.color != color;
+  bool shouldRepaint(_CumulativeScorePainter old) => old.totals != totals || old.selected != selected;
 }

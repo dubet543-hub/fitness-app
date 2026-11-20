@@ -5,6 +5,7 @@ import '../api_service.dart';
 import '../services/dashboard_metrics.dart';
 import '../services/entitlements.dart';
 import '../widgets/feature_gate.dart';
+import '../widgets/common_widgets.dart';
 
 // ── Screen ─────────────────────────────────────────────────────────────────────
 
@@ -158,8 +159,10 @@ class _WMState extends State<WorkloadMonitorScreen>
 
 // ── Shared bits ───────────────────────────────────────────────────────────────
 
-/// Chart axis / tick text.
-const TextStyle _kAxis = TextStyle(color: kTextMuted, fontSize: 11);
+/// Chart axis / tick text. kTextSecondary, not kTextMuted — kTextMuted fails
+/// WCAG AA contrast at this text size. 11.5, not 11 — a touch more legible
+/// on small phones without crowding the chart.
+const TextStyle _kAxis = TextStyle(color: kTextSecondary, fontSize: 11.5);
 
 /// Tabular figures so numbers in columns line up.
 const List<FontFeature> _kTabular = [FontFeature.tabularFigures()];
@@ -407,8 +410,15 @@ class _SectionView extends StatelessWidget {
               style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.4),
             ),
           ),
-          const SizedBox(height: 14),
+          const SizedBox(height: 4),
+          const Text(
+            'Training and Skill track their own sessions separately; Daily total combines both into one load series — that\'s why their ACWR values differ.',
+            style: TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.3),
+          ),
+          const SizedBox(height: 16),
 
+          const SectionHeader('Summary'),
+          const SizedBox(height: 10),
           // ── Key metrics, in pairs ──────────────────────────────────────────
           _pair(
             _MetricCard(label: 'Session load', value: _last.load.toStringAsFixed(0)),
@@ -468,14 +478,21 @@ class _SectionView extends StatelessWidget {
           // ── Date range filter (kept here, right after Tomorrow's Load
           // Target, instead of pinned above the tabs) ────────────────────────
           _FilterBar(selected: range, onChanged: onRangeChanged),
-          const SizedBox(height: 16),
+          const SizedBox(height: 20),
 
+          const SectionHeader('Detailed analysis'),
+          const SizedBox(height: 10),
           // ── ACWR Gauge ─────────────────────────────────────────────────────
           _panel(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _panelTitle('ACWR zone'),
+                const SizedBox(height: 4),
+                const Text(
+                  'Acute ÷ chronic load — current workload vs. your recent average.',
+                  style: TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.3),
+                ),
                 const SizedBox(height: 12),
                 _AcwrGauge(acwr: acwr),
               ],
@@ -534,6 +551,11 @@ class _SectionView extends StatelessWidget {
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 _panelTitle('Z-score trend'),
+                const SizedBox(height: 4),
+                const Text(
+                  "How unusual today's load is vs. your recent pattern — a separate calculation from ACWR.",
+                  style: TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.3),
+                ),
                 const SizedBox(height: 8),
                 Wrap(spacing: 14, runSpacing: 6, children: [
                   _legendDot(kSuccess, 'Normal'),
@@ -560,14 +582,29 @@ class _SectionView extends StatelessWidget {
                 const SizedBox(height: 2),
                 Text('Latest ${data.length.clamp(0, 10)} entries',
                     style: const TextStyle(fontSize: 13, color: kTextSecondary)),
-                const SizedBox(height: 14),
-                const _SessionHeader(),
-                ...List.generate(
-                  data.length.clamp(0, 10),
-                  (i) {
-                    final idx = data.length - 1 - i;
-                    return _SessionRow(pt: data[idx]);
-                  },
+                const SizedBox(height: 6),
+                const Text('Scroll sideways for every column',
+                    style: TextStyle(fontSize: 11.5, color: kTextSecondary)),
+                const SizedBox(height: 10),
+                SingleChildScrollView(
+                  scrollDirection: Axis.horizontal,
+                  physics: const BouncingScrollPhysics(),
+                  child: SizedBox(
+                    width: _kLogColW.reduce((a, b) => a + b) + (_kLogColW.length - 1) * _kLogGap,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
+                      children: [
+                        const _SessionHeader(),
+                        ...List.generate(
+                          data.length.clamp(0, 10),
+                          (i) {
+                            final idx = data.length - 1 - i;
+                            return _SessionRow(pt: data[idx]);
+                          },
+                        ),
+                      ],
+                    ),
+                  ),
                 ),
               ],
             ),
@@ -591,7 +628,7 @@ class _SectionView extends StatelessWidget {
     style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: kTextPrimary, letterSpacing: -0.2),
   );
 
-  Widget _hint(String text) => Text(text, style: const TextStyle(fontSize: 12, color: kTextMuted));
+  Widget _hint(String text) => Text(text, style: const TextStyle(fontSize: 12, color: kTextSecondary));
 
   Widget _legend(Color bar) {
     return Wrap(spacing: 16, runSpacing: 6, children: [
@@ -834,13 +871,20 @@ final Paint _kGridPaint = Paint()..color = kBorder..strokeWidth = 0.6;
 typedef _TipRow = (String label, String value, Color? dot);
 
 /// Flat dark tooltip with a hairline edge, shared by the three charts.
-void _paintTooltip(Canvas canvas, Size size, double x, double top, double minX,
+///
+/// [viewLeft]/[viewRight] are the CURRENTLY VISIBLE window in canvas-space
+/// (the chart scrolls horizontally, so the canvas is usually wider than what
+/// is on screen). Clamping against those — not against the full canvas
+/// [size] — is what keeps the tooltip from landing in a scrolled-out-of-view
+/// part of the chart.
+void _paintTooltip(Canvas canvas, Size size, double x, double top, double viewLeft, double viewRight,
     String header, List<_TipRow> rows) {
   const tw = 148.0, lh = 18.0, pad = 10.0;
   final h = pad * 2 + (rows.length + 1) * lh - 4;
   double tx = x + 10;
-  if (tx + tw > size.width) tx = x - tw - 10;
-  if (tx < minX) tx = minX;
+  if (tx + tw > viewRight) tx = x - tw - 10;
+  if (tx < viewLeft) tx = viewLeft;
+  if (tx + tw > viewRight) tx = viewRight - tw; // viewport narrower than the tooltip
   final ty = top + 2;
   final rrect = RRect.fromRectAndRadius(Rect.fromLTWH(tx, ty, tw, h), const Radius.circular(10));
   canvas.drawRRect(rrect, Paint()..color = kSurface);
@@ -930,11 +974,18 @@ Path _smoothPath(List<Offset> pts) {
 }
 
 /// Horizontal scroller + tap-to-select wrapper shared by the three charts.
-class _ScrollableChart extends StatelessWidget {
+///
+/// Tracks the scroll offset live so the painter always knows the currently
+/// visible window (in canvas-space) to clamp its tooltip against — see
+/// _paintTooltip's viewLeft/viewRight doc. Before this, painters clamped
+/// against the full (often much wider) scrollable canvas, so a tooltip
+/// opened near the edge of the visible, scrolled-into-view region could sit
+/// outside it, clipped by the SingleChildScrollView.
+class _ScrollableChart extends StatefulWidget {
   final int count;
   final int? selected;
   final ValueChanged<int?> onSelect;
-  final CustomPainter Function(double contentW) painter;
+  final CustomPainter Function(double contentW, double viewLeft, double viewRight) painter;
   const _ScrollableChart({
     required this.count,
     required this.selected,
@@ -945,30 +996,51 @@ class _ScrollableChart extends StatelessWidget {
   static const lPad = 40.0, slotW = 30.0;
 
   @override
+  State<_ScrollableChart> createState() => _ScrollableChartState();
+}
+
+class _ScrollableChartState extends State<_ScrollableChart> {
+  final _controller = ScrollController();
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
   Widget build(BuildContext context) {
     // Fill the panel exactly when the points fit; scroll when they don't.
     return LayoutBuilder(builder: (context, constraints) {
       final minW = constraints.hasBoundedWidth
           ? constraints.maxWidth
           : MediaQuery.of(context).size.width - 72.0;
-      final contentW = max(slotW * count, minW - lPad);
-      final chartW = contentW + lPad;
+      final contentW = max(_ScrollableChart.slotW * widget.count, minW - _ScrollableChart.lPad);
+      final chartW = contentW + _ScrollableChart.lPad;
 
       return SingleChildScrollView(
+        controller: _controller,
         scrollDirection: Axis.horizontal,
         physics: const BouncingScrollPhysics(),
         child: GestureDetector(
           onTapDown: (d) {
-            final lx = d.localPosition.dx - lPad;
+            final lx = d.localPosition.dx - _ScrollableChart.lPad;
             if (lx < 0) return;
-            final sl = contentW / count;
-            final idx = (lx / sl).round().clamp(0, count - 1);
+            final sl = contentW / widget.count;
+            final idx = (lx / sl).round().clamp(0, widget.count - 1);
             hapticSelect();
-            onSelect(selected == idx ? null : idx);
+            widget.onSelect(widget.selected == idx ? null : idx);
           },
           child: SizedBox(
             width: chartW,
-            child: CustomPaint(painter: painter(contentW)),
+            child: AnimatedBuilder(
+              animation: _controller,
+              builder: (context, _) {
+                final viewLeft = _controller.hasClients ? _controller.offset : 0.0;
+                final viewRight = viewLeft + minW;
+                return CustomPaint(painter: widget.painter(contentW, viewLeft, viewRight));
+              },
+            ),
           ),
         ),
       );
@@ -996,11 +1068,13 @@ class _InteractiveLoadChartState extends State<_InteractiveLoadChart> {
       count: widget.data.length,
       selected: _sel,
       onSelect: (i) => setState(() => _sel = i),
-      painter: (contentW) => _LoadChartPainter(
+      painter: (contentW, viewLeft, viewRight) => _LoadChartPainter(
         data: widget.data,
         barColor: widget.barColor,
         selectedIdx: _sel,
         contentW: contentW,
+        viewLeft: viewLeft,
+        viewRight: viewRight,
       ),
     );
   }
@@ -1011,9 +1085,17 @@ class _LoadChartPainter extends CustomPainter {
   final Color barColor;
   final int? selectedIdx;
   final double contentW;
+  final double viewLeft, viewRight;
   static const _lPad = 40.0;
 
-  _LoadChartPainter({required this.data, required this.barColor, required this.contentW, this.selectedIdx});
+  _LoadChartPainter({
+    required this.data,
+    required this.barColor,
+    required this.contentW,
+    required this.viewLeft,
+    required this.viewRight,
+    this.selectedIdx,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1082,7 +1164,7 @@ class _LoadChartPainter extends CustomPainter {
       final exert = data[si].load > 0
           ? (min(10.0, 2.087 * log(data[si].load / 50.0 + 1.0) + 2.0)).toStringAsFixed(1)
           : '—';
-      _paintTooltip(canvas, size, x, tPad, lp, data[si].d, [
+      _paintTooltip(canvas, size, x, tPad, viewLeft, viewRight, data[si].d, [
         ('Load',     data[si].load.toStringAsFixed(0), null),
         ('Exertion', '$exert / 10', null),
         ('Acute',    data[si].acute.toStringAsFixed(0), null),
@@ -1098,7 +1180,7 @@ class _LoadChartPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _LoadChartPainter old) =>
       old.data != data || old.barColor != barColor || old.selectedIdx != selectedIdx ||
-      old.contentW != contentW;
+      old.contentW != contentW || old.viewLeft != viewLeft || old.viewRight != viewRight;
 }
 
 // ── Interactive ACWR Trend Chart ──────────────────────────────────────────────
@@ -1121,11 +1203,13 @@ class _InteractiveAcwrChartState extends State<_InteractiveAcwrChart> {
       count: widget.data.length,
       selected: _sel,
       onSelect: (i) => setState(() => _sel = i),
-      painter: (contentW) => _AcwrPainter(
+      painter: (contentW, viewLeft, viewRight) => _AcwrPainter(
         data: widget.data,
         lineColor: widget.lineColor,
         selectedIdx: _sel,
         contentW: contentW,
+        viewLeft: viewLeft,
+        viewRight: viewRight,
       ),
     );
   }
@@ -1136,9 +1220,17 @@ class _AcwrPainter extends CustomPainter {
   final Color lineColor;
   final int? selectedIdx;
   final double contentW;
+  final double viewLeft, viewRight;
   static const _lPad = 40.0;
 
-  _AcwrPainter({required this.data, required this.lineColor, required this.contentW, this.selectedIdx});
+  _AcwrPainter({
+    required this.data,
+    required this.lineColor,
+    required this.contentW,
+    required this.viewLeft,
+    required this.viewRight,
+    this.selectedIdx,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1217,7 +1309,7 @@ class _AcwrPainter extends CustomPainter {
       final x = xAt(si);
       canvas.drawLine(Offset(x, tPad), Offset(x, tPad + chartH),
           Paint()..color = kBorderBright..strokeWidth = 1);
-      _paintTooltip(canvas, size, x, tPad, lp, data[si].d, [
+      _paintTooltip(canvas, size, x, tPad, viewLeft, viewRight, data[si].d, [
         ('ACWR', vals[si].toStringAsFixed(2), segColor(vals[si])),
       ]);
     }
@@ -1238,7 +1330,8 @@ class _AcwrPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _AcwrPainter old) =>
       old.data != data || old.selectedIdx != selectedIdx ||
-      old.lineColor != lineColor || old.contentW != contentW;
+      old.lineColor != lineColor || old.contentW != contentW ||
+      old.viewLeft != viewLeft || old.viewRight != viewRight;
 }
 
 // ── Interactive Z-Score Chart ─────────────────────────────────────────────────
@@ -1261,11 +1354,13 @@ class _InteractiveZChartState extends State<_InteractiveZChart> {
       count: widget.data.length,
       selected: _sel,
       onSelect: (i) => setState(() => _sel = i),
-      painter: (contentW) => _ZScorePainter(
+      painter: (contentW, viewLeft, viewRight) => _ZScorePainter(
         data: widget.data,
         lineColor: widget.lineColor,
         selectedIdx: _sel,
         contentW: contentW,
+        viewLeft: viewLeft,
+        viewRight: viewRight,
       ),
     );
   }
@@ -1276,9 +1371,17 @@ class _ZScorePainter extends CustomPainter {
   final Color lineColor;
   final int? selectedIdx;
   final double contentW;
+  final double viewLeft, viewRight;
   static const _lPad = 40.0;
 
-  _ZScorePainter({required this.data, required this.lineColor, required this.contentW, this.selectedIdx});
+  _ZScorePainter({
+    required this.data,
+    required this.lineColor,
+    required this.contentW,
+    required this.viewLeft,
+    required this.viewRight,
+    this.selectedIdx,
+  });
 
   @override
   void paint(Canvas canvas, Size size) {
@@ -1375,7 +1478,7 @@ class _ZScorePainter extends CustomPainter {
           Paint()..color = kBorderBright..strokeWidth = 1);
       final z = data[si].z;
       final col = ptColor(vals[si]);
-      _paintTooltip(canvas, size, x, tPad, lp, data[si].d, [
+      _paintTooltip(canvas, size, x, tPad, viewLeft, viewRight, data[si].d, [
         ('Z-score', z.toStringAsFixed(2), null),
         ('', z.abs() > 2 ? 'Flagged' : 'Normal', col),
       ]);
@@ -1388,13 +1491,18 @@ class _ZScorePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _ZScorePainter old) =>
       old.data != data || old.selectedIdx != selectedIdx ||
-      old.lineColor != lineColor || old.contentW != contentW;
+      old.lineColor != lineColor || old.contentW != contentW ||
+      old.viewLeft != viewLeft || old.viewRight != viewRight;
 }
 
 // ── Session Log ───────────────────────────────────────────────────────────────
 // A compact table: one header row, then one hairline-separated row per day.
 
-const _kLogFlex = [4, 4, 5, 4, 5, 5, 5]; // Date, Load, Exertion, Acute, Chronic, ACWR, Z
+// Fixed column widths (not flex) so text never has to shrink below a legible
+// size on small phones — the table scrolls horizontally instead, via the
+// SingleChildScrollView around it in _SectionView.
+const _kLogColW = <double>[64, 60, 68, 60, 68, 70, 60]; // Date, Load, Exertion, Acute, Chronic, ACWR, Z
+const _kLogGap = 10.0;
 
 class _SessionHeader extends StatelessWidget {
   const _SessionHeader();
@@ -1407,18 +1515,17 @@ class _SessionHeader extends StatelessWidget {
       child: Padding(
         padding: const EdgeInsets.only(bottom: 10),
         child: Row(children: [
-          for (int i = 0; i < _labels.length; i++)
-            Expanded(
-              flex: _kLogFlex[i],
+          for (int i = 0; i < _labels.length; i++) ...[
+            if (i > 0) const SizedBox(width: _kLogGap),
+            SizedBox(
+              width: _kLogColW[i],
               child: Align(
                 alignment: i == 0 ? Alignment.centerLeft : Alignment.centerRight,
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  child: Text(_labels[i],
-                      style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: kTextMuted)),
-                ),
+                child: Text(_labels[i],
+                    style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w500, color: kTextSecondary)),
               ),
             ),
+          ],
         ]),
       ),
     );
@@ -1458,11 +1565,17 @@ class _SessionRow extends StatelessWidget {
           child: Row(children: [
             _cell(0, Text(pt.d,
                 style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kTextPrimary))),
+            const SizedBox(width: _kLogGap),
             _cell(1, _num(pt.load.toStringAsFixed(0))),
+            const SizedBox(width: _kLogGap),
             _cell(2, _num(exert)),
+            const SizedBox(width: _kLogGap),
             _cell(3, _num(pt.acute.toStringAsFixed(0))),
+            const SizedBox(width: _kLogGap),
             _cell(4, _num(pt.chronic.toStringAsFixed(0))),
+            const SizedBox(width: _kLogGap),
             _cell(5, _num(acwr, dot: pt.acwr <= 0 ? null : acwrCol(pt.acwr))),
+            const SizedBox(width: _kLogGap),
             _cell(6, _num(pt.z.toStringAsFixed(2), dot: flagged ? kDanger : null)),
           ]),
         ),
@@ -1470,8 +1583,8 @@ class _SessionRow extends StatelessWidget {
     );
   }
 
-  Widget _cell(int col, Widget child) => Expanded(
-    flex: _kLogFlex[col],
+  Widget _cell(int col, Widget child) => SizedBox(
+    width: _kLogColW[col],
     child: Align(
       alignment: col == 0 ? Alignment.centerLeft : Alignment.centerRight,
       child: FittedBox(fit: BoxFit.scaleDown, child: child),

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../api_service.dart';
 import '../core/theme.dart';
 import '../services/dashboard_metrics.dart';
@@ -35,6 +36,11 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
   final _roomTempCtrl     = TextEditingController();
   final _roomNoiseCtrl    = TextEditingController();
   final _roomLightCtrl    = TextEditingController();
+  final _disturbanceFocus        = FocusNode();
+  final _disturbanceMinutesFocus = FocusNode();
+  final _roomTempFocus   = FocusNode();
+  final _roomNoiseFocus  = FocusNode();
+  final _roomLightFocus  = FocusNode();
 
   // ── Mood questions ────────────────────────────────────────────────────────
   String  _motivation    = '';
@@ -62,6 +68,59 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
   }
 
   bool get _showExtended => _wellness >= 3 || _fatigue >= 3;
+
+  static const _defaultTimeToBed    = TimeOfDay(hour: 22, minute: 0);
+  static const _defaultSleepTime    = TimeOfDay(hour: 22, minute: 20);
+  static const _defaultWakeUpTime   = TimeOfDay(hour: 6,  minute: 0);
+  static const _defaultOutOfBedTime = TimeOfDay(hour: 6,  minute: 10);
+
+  /// True once anything differs from the untouched defaults — gates the
+  /// unsaved-changes confirmation on cancel/back.
+  bool get _isDirty =>
+      _sleepScore != 3 || _wellness != 3 || _soreness != 3 || _fatigue != 3 ||
+      _timeToBed    != _defaultTimeToBed ||
+      _sleepTime    != _defaultSleepTime ||
+      _wakeUpTime   != _defaultWakeUpTime ||
+      _outOfBedTime != _defaultOutOfBedTime ||
+      _disturbances ||
+      _disturbanceCtrl.text.isNotEmpty ||
+      _disturbanceMinutesCtrl.text.isNotEmpty ||
+      _roomTempCtrl.text.isNotEmpty ||
+      _roomNoiseCtrl.text.isNotEmpty ||
+      _roomLightCtrl.text.isNotEmpty ||
+      _motivation.isNotEmpty ||
+      _appetite.isNotEmpty ||
+      _externalFactors.isNotEmpty ||
+      _needsPsych.isNotEmpty ||
+      _fatigueSymptoms.isNotEmpty ||
+      _perfDecrease.isNotEmpty ||
+      _perfDescCtrl.text.isNotEmpty;
+
+  /// Shows a "discard unsaved changes?" confirmation when the form has data
+  /// in it; returns true if the caller should proceed with leaving.
+  Future<bool> _confirmDiscardIfDirty() async {
+    if (!_isDirty) return true;
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Discard this wellness log?'),
+        content: const Text(
+            "You have unsaved changes. If you leave now, they won't be saved."),
+        actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Keep editing'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('Discard', style: TextStyle(color: kDanger)),
+          ),
+        ],
+      ),
+    );
+    return result ?? false;
+  }
 
   int _mins(TimeOfDay t) => t.hour * 60 + t.minute;
 
@@ -187,23 +246,43 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
     _roomNoiseCtrl.dispose();
     _roomLightCtrl.dispose();
     _perfDescCtrl.dispose();
+    for (final f in [
+      _disturbanceFocus, _disturbanceMinutesFocus,
+      _roomTempFocus, _roomNoiseFocus, _roomLightFocus,
+    ]) { f.dispose(); }
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) => FeatureGuard(
-      feature: FeatureKeys.recovery, child: _gatedBody(context));
+      feature: FeatureKeys.recovery, child: _gatedBody());
 
-  Widget _gatedBody(BuildContext context) {
-    return Scaffold(
-      backgroundColor: kBg,
-      appBar: AppBar(
-        title: const Text('Wellness log'),
-      ),
-      body: ListView(
-        physics: const BouncingScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(kGutter, 8, kGutter, 40),
-        children: [
+  Widget _gatedBody() {
+    return PopScope(
+      // Guards the system back button/gesture and the AppBar's own back
+      // arrow (both go through Navigator.maybePop, which respects this).
+      // A pop this screen initiates itself — Cancel, or after a successful
+      // save — calls Navigator.pop() directly, which always proceeds
+      // regardless of canPop, so it does its own check first instead.
+      canPop: !_isDirty,
+      onPopInvokedWithResult: (didPop, result) async {
+        if (didPop) return;
+        if (await _confirmDiscardIfDirty() && mounted) {
+          Navigator.of(context).pop();
+        }
+      },
+      child: Scaffold(
+        backgroundColor: kBg,
+        appBar: AppBar(
+          title: const Text('Wellness log'),
+        ),
+        body: GestureDetector(
+          behavior: HitTestBehavior.opaque,
+          onTap: () => FocusScope.of(context).unfocus(),
+          child: ListView(
+            physics: const BouncingScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(kGutter, 8, kGutter, 40),
+            children: [
           // ── Readiness Ratings ───────────────────────────────────────────
           const _SectionHeader(title: 'Daily readiness', subtitle: '1 = Excellent · 5 = Very poor'),
           const SizedBox(height: 12),
@@ -269,25 +348,48 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
           ),
           if (_disturbances) ...[
             const SizedBox(height: 12),
-            _InputField(controller: _disturbanceCtrl, hint: 'Describe disturbance (e.g. Cramps, Noisy)'),
+            _InputField(
+              controller: _disturbanceCtrl,
+              label: 'Disturbance details (optional)',
+              hint: 'e.g. Cramps, Noisy',
+              focusNode: _disturbanceFocus,
+              textInputAction: TextInputAction.next,
+              onEditingComplete: () => _disturbanceMinutesFocus.requestFocus(),
+            ),
             const SizedBox(height: 12),
             _InputField(
               controller: _disturbanceMinutesCtrl,
-              hint: 'Minutes awake during disturbance (e.g. 15)',
-              label: 'Time awake during disturbance',
+              hint: 'e.g. 15',
+              label: 'Time awake during disturbance (optional)',
               keyboardType: TextInputType.number,
+              inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+              focusNode: _disturbanceMinutesFocus,
+              textInputAction: TextInputAction.done,
+              onEditingComplete: () => _disturbanceMinutesFocus.unfocus(),
               onChanged: (_) => setState(() {}),
             ),
           ],
           const SizedBox(height: 24),
 
           // Room Conditions
-          const _SectionLabel('Room conditions'),
+          const _SectionLabel('Room conditions (optional)'),
           const SizedBox(height: 8),
           _Group(children: [
-            _InlineField(controller: _roomTempCtrl,  label: 'Temp',  hint: 'Temperature (e.g. 20°C)'),
-            _InlineField(controller: _roomNoiseCtrl, label: 'Noise', hint: 'Noise (e.g. Silent)'),
-            _InlineField(controller: _roomLightCtrl, label: 'Light', hint: 'Light (e.g. Pitch Black)'),
+            _InlineField(
+              controller: _roomTempCtrl, label: 'Temp', hint: 'e.g. 20°C',
+              focusNode: _roomTempFocus, textInputAction: TextInputAction.next,
+              onEditingComplete: () => _roomNoiseFocus.requestFocus(),
+            ),
+            _InlineField(
+              controller: _roomNoiseCtrl, label: 'Noise', hint: 'e.g. Silent',
+              focusNode: _roomNoiseFocus, textInputAction: TextInputAction.next,
+              onEditingComplete: () => _roomLightFocus.requestFocus(),
+            ),
+            _InlineField(
+              controller: _roomLightCtrl, label: 'Light', hint: 'e.g. Pitch Black',
+              focusNode: _roomLightFocus, textInputAction: TextInputAction.done,
+              onEditingComplete: () => _roomLightFocus.unfocus(),
+            ),
           ]),
 
           // ── Extended Questions (when wellness >= 3 OR fatigue >= 3) ────
@@ -296,12 +398,12 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
             const _Notice(
               icon: Icons.info_outline_rounded,
               iconColor: kTextSecondary,
-              text: 'Wellness or fatigue concern detected — please complete the additional questions below.',
+              text: 'Your wellness or fatigue rating suggests a few optional follow-up questions below may help — answer any that apply.',
             ),
             const SizedBox(height: 28),
 
             // ── Mood Questions ────────────────────────────────────────
-            const _SectionHeader(title: 'Mood assessment'),
+            const _SectionHeader(title: 'Mood assessment (optional)'),
             const SizedBox(height: 16),
 
             const _SectionLabel('1. Current motivation level for training & competition'),
@@ -367,7 +469,7 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
             const SizedBox(height: 32),
 
             // ── Fatigue Questions ──────────────────────────────────────
-            const _SectionHeader(title: 'Fatigue assessment'),
+            const _SectionHeader(title: 'Fatigue assessment (optional)'),
             const SizedBox(height: 16),
 
             const _SectionLabel('1. Physical symptoms of fatigue you are currently experiencing? (Select all)'),
@@ -405,7 +507,7 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
             ),
             if (_perfDecrease == 'significant' || _perfDecrease == 'slight') ...[
               const SizedBox(height: 24),
-              const _SectionLabel('3. Describe the nature of the performance decrease:'),
+              const _SectionLabel('3. Describe the nature of the performance decrease (optional):'),
               const SizedBox(height: 8),
               _InputField(
                 controller: _perfDescCtrl,
@@ -428,17 +530,43 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
             ),
             const SizedBox(height: 12),
           ],
-          SizedBox(
-            width: double.infinity,
-            height: 52,
-            child: ElevatedButton(
-              onPressed: (_submitting || _alreadyLogged) ? null : () { hapticConfirm(); _submit(); },
-              child: _submitting
-                  ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: kTextSecondary))
-                  : Text(_alreadyLogged ? 'Logged for today' : 'Save wellness log'),
-            ),
+          Row(
+            children: [
+              Expanded(
+                child: SizedBox(
+                  height: 52,
+                  child: OutlinedButton(
+                    // A direct Navigator.pop() call always proceeds — it
+                    // does not go through PopScope's canPop — so this path
+                    // confirms for itself rather than relying on PopScope,
+                    // which only guards the system back button/gesture.
+                    onPressed: _submitting ? null : () async {
+                      hapticSelect();
+                      if (await _confirmDiscardIfDirty() && mounted) {
+                        Navigator.of(context).pop();
+                      }
+                    },
+                    child: const Text('Cancel'),
+                  ),
+                ),
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: SizedBox(
+                  height: 52,
+                  child: ElevatedButton(
+                    onPressed: (_submitting || _alreadyLogged) ? null : () { hapticConfirm(); _submit(); },
+                    child: _submitting
+                        ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2, color: kTextSecondary))
+                        : Text(_alreadyLogged ? 'Logged for today' : 'Save wellness log'),
+                  ),
+                ),
+              ),
+            ],
           ),
-        ],
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -668,24 +796,33 @@ class _ToggleTile extends StatelessWidget {
   const _ToggleTile({required this.label, required this.value, required this.onChanged});
 
   @override
-  Widget build(BuildContext context) => Container(
-    constraints: const BoxConstraints(minHeight: 56),
-    padding: const EdgeInsets.only(left: 16, right: 8),
-    decoration: BoxDecoration(
-      color: kCard,
+  Widget build(BuildContext context) => Material(
+    color: kCard,
+    shape: RoundedRectangleBorder(
       borderRadius: BorderRadius.circular(kRadius),
-      border: Border.all(color: kBorder, width: 0.6),
+      side: const BorderSide(color: kBorder, width: 0.6),
     ),
-    child: Row(
-      children: [
-        Expanded(
-          child: Text(label, style: const TextStyle(fontSize: 16, color: kTextPrimary, fontWeight: FontWeight.w500)),
+    clipBehavior: Clip.antiAlias,
+    child: InkWell(
+      // The whole row toggles, not just the small Switch — a bigger, more
+      // consistent touch target, matching _TimePickerTile's own whole-row-tap
+      // pattern in this file.
+      onTap: () { hapticSelect(); onChanged(!value); },
+      child: Container(
+        constraints: const BoxConstraints(minHeight: 56),
+        padding: const EdgeInsets.only(left: 16, right: 8),
+        child: Row(
+          children: [
+            Expanded(
+              child: Text(label, style: const TextStyle(fontSize: 16, color: kTextPrimary, fontWeight: FontWeight.w500)),
+            ),
+            Switch(
+              value: value,
+              onChanged: (v) { hapticSelect(); onChanged(v); },
+            ),
+          ],
         ),
-        Switch(
-          value: value,
-          onChanged: (v) { hapticSelect(); onChanged(v); },
-        ),
-      ],
+      ),
     ),
   );
 }
@@ -696,10 +833,15 @@ class _InputField extends StatelessWidget {
   final String? label;
   final int     maxLines;
   final TextInputType? keyboardType;
+  final List<TextInputFormatter>? inputFormatters;
   final ValueChanged<String>? onChanged;
+  final FocusNode? focusNode;
+  final TextInputAction? textInputAction;
+  final VoidCallback? onEditingComplete;
   const _InputField({
     required this.controller, required this.hint, this.label, this.maxLines = 1,
-    this.keyboardType, this.onChanged,
+    this.keyboardType, this.inputFormatters, this.onChanged,
+    this.focusNode, this.textInputAction, this.onEditingComplete,
   });
 
   @override
@@ -715,9 +857,13 @@ class _InputField extends StatelessWidget {
       ],
       TextField(
         controller: controller,
+        focusNode: focusNode,
         maxLines: maxLines,
         keyboardType: keyboardType,
+        inputFormatters: inputFormatters,
         onChanged: onChanged,
+        textInputAction: textInputAction,
+        onEditingComplete: onEditingComplete,
         style: const TextStyle(color: kTextPrimary, fontSize: 16),
         decoration: InputDecoration(hintText: hint),
       ),
@@ -730,7 +876,13 @@ class _InlineField extends StatelessWidget {
   final TextEditingController controller;
   final String label;
   final String hint;
-  const _InlineField({required this.controller, required this.label, required this.hint});
+  final FocusNode? focusNode;
+  final TextInputAction? textInputAction;
+  final VoidCallback? onEditingComplete;
+  const _InlineField({
+    required this.controller, required this.label, required this.hint,
+    this.focusNode, this.textInputAction, this.onEditingComplete,
+  });
 
   @override
   Widget build(BuildContext context) => ConstrainedBox(
@@ -746,6 +898,9 @@ class _InlineField extends StatelessWidget {
           Expanded(
             child: TextField(
               controller: controller,
+              focusNode: focusNode,
+              textInputAction: textInputAction,
+              onEditingComplete: onEditingComplete,
               style: const TextStyle(color: kTextPrimary, fontSize: 16),
               decoration: InputDecoration(
                 hintText: hint,
