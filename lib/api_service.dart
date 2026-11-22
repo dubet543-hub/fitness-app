@@ -503,6 +503,26 @@ class ApiService {
     return list.cast<Map<String, dynamic>>();
   }
 
+  /// GET /api/sessions/bowling-stats — Dashboard Bowling Statistics.
+  /// [from]/[to] must already be local-day boundaries converted to UTC
+  /// instants by the caller (start of [from]'s day, end of [to]'s day) —
+  /// this call does no timezone math of its own, same division of
+  /// responsibility as every other date sent to this API.
+  static Future<Map<String, dynamic>> fetchBowlingStats({
+    required DateTime from,
+    required DateTime to,
+  }) async {
+    final uri = Uri.parse('$_baseUrl/sessions/bowling-stats').replace(queryParameters: {
+      'from': from.toIso8601String(),
+      'to': to.toIso8601String(),
+    });
+    final res = await _send(http.get(uri, headers: await _authHeaders()));
+    if (res.statusCode != 200) {
+      throw Exception(_body(res)['error'] ?? 'Failed to fetch bowling statistics');
+    }
+    return _body(res);
+  }
+
   // ── Body composition ────────────────────────────────────────────────────
 
   /// POST /api/body-composition — sync a computed estimate so coaches/admins

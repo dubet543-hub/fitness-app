@@ -37,6 +37,15 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
   AthleteMetrics? _metrics; // null while the initial load is in flight
   late final TabController _tabs;
 
+  // ── Bowling Statistics (dashboard date-range section) ─────────────────────
+  // Defaults to the last 7 days — an athlete opening this for the first
+  // time sees something immediately rather than an empty range.
+  late DateTime _bowlingFrom = DateTime.now().subtract(const Duration(days: 6));
+  late DateTime _bowlingTo = DateTime.now();
+  Map<String, dynamic>? _bowlingStats;
+  bool _bowlingLoading = false;
+  String? _bowlingError;
+
   @override
   void initState() {
     super.initState();
@@ -54,11 +63,64 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
       if (!mounted) return;
       setState(() => _metrics = AthleteMetrics.empty);
     });
+    _loadBowlingStats();
+    // Ticks whenever a skill (or any) session is logged/edited elsewhere in
+    // the app (see training_load_screen.dart's AthleteMetricsService.
+    // invalidate() calls) — the same cross-screen refresh mechanism Home
+    // already relies on, reused here instead of inventing a second one.
+    AthleteMetricsService.revision.addListener(_onMetricsRevision);
+  }
+
+  void _onMetricsRevision() => _loadBowlingStats();
+
+  Future<void> _loadBowlingStats() async {
+    setState(() { _bowlingLoading = true; _bowlingError = null; });
+    try {
+      // Local calendar-day boundaries, converted to UTC instants here (on
+      // the client, which actually knows the device's timezone) — the
+      // backend only ever compares the exact instants it's given, same
+      // division of responsibility as every session's own save already
+      // uses (see training_load_screen.dart's now.toUtc()...).
+      final fromBoundary = DateTime(_bowlingFrom.year, _bowlingFrom.month, _bowlingFrom.day);
+      final toBoundary = DateTime(_bowlingTo.year, _bowlingTo.month, _bowlingTo.day, 23, 59, 59, 999);
+      final stats = await ApiService.fetchBowlingStats(from: fromBoundary, to: toBoundary);
+      if (!mounted) return;
+      setState(() => _bowlingStats = stats);
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _bowlingError = 'Could not load bowling statistics');
+    } finally {
+      if (mounted) setState(() => _bowlingLoading = false);
+    }
+  }
+
+  Future<void> _pickBowlingDate({required bool isStart}) async {
+    final now = DateTime.now();
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: isStart ? _bowlingFrom : _bowlingTo,
+      firstDate: DateTime(now.year - 5),
+      lastDate: now,
+      helpText: isStart ? 'Start date' : 'End date',
+    );
+    if (picked == null) return;
+    setState(() {
+      if (isStart) {
+        _bowlingFrom = picked;
+        // Prevent End Date being earlier than Start Date.
+        if (_bowlingTo.isBefore(_bowlingFrom)) _bowlingTo = _bowlingFrom;
+      } else {
+        _bowlingTo = picked;
+        if (_bowlingFrom.isAfter(_bowlingTo)) _bowlingFrom = _bowlingTo;
+      }
+    });
+    _loadBowlingStats();
   }
 
   @override
   void dispose() {
     _tabs.dispose();
+    AthleteMetricsService.revision.removeListener(_onMetricsRevision);
     super.dispose();
   }
 
@@ -644,12 +706,25 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
 
   Widget _todayTab() {
     // train/skill/total are built on the same day grid, so one emptiness check
-    // covers all three.
+    // covers all three. Bowling Statistics has its own independent data
+    // source (a date range the athlete picks, not "today"), so it is never
+    // gated behind this — a player can have bowled plenty in their chosen
+    // range with zero *recent* training/skill activity.
     if (_m.total.isEmpty) {
-      return _emptyState(
-        icon: Icons.local_fire_department_outlined,
-        title: 'No data for today yet',
-        hint: "Log a session or wellness check-in to see today's summary here.",
+      return SingleChildScrollView(
+        physics: const BouncingScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(kGutter, 16, kGutter, 32),
+        child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+          _emptyState(
+            icon: Icons.local_fire_department_outlined,
+            title: 'No data for today yet',
+            hint: "Log a session or wellness check-in to see today's summary here.",
+          ),
+          const SizedBox(height: 20),
+          const SectionHeader('Bowling Statistics'),
+          const SizedBox(height: 8),
+          _bowlingStatsSection(),
+        ]),
       );
     }
     final train = _m.train.last;
@@ -700,6 +775,11 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
         const SectionHeader('Wellness & recovery'),
         const SizedBox(height: 8),
         _todayWellnessPanel(well, sleep, wellnessToday, sleepToday, readyCol),
+        const SizedBox(height: 20),
+
+        const SectionHeader('Bowling Statistics'),
+        const SizedBox(height: 8),
+        _bowlingStatsSection(),
       ]),
     );
   }
@@ -1111,6 +1191,68 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
 
   /// Flat card with a hairline edge; tappable (with ripple + haptic) when
   /// [onTap] is given.
+  // ── Bowling Statistics section (Today tab) ─────────────────────────────────
+  Widget _bowlingStatsSection() {
+    final stats = _bowlingStats;
+    return _panel(
+      child: Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+        Row(children: [
+          Expanded(
+            child: _DatePickerField(
+              label: 'Start Date',
+              value: _bowlingFrom,
+              formatted: _fmtLongDate(_bowlingFrom),
+              onTap: () => _pickBowlingDate(isStart: true),
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: _DatePickerField(
+              label: 'End Date',
+              value: _bowlingTo,
+              formatted: _fmtLongDate(_bowlingTo),
+              onTap: () => _pickBowlingDate(isStart: false),
+            ),
+          ),
+        ]),
+        const SizedBox(height: 16),
+        if (_bowlingLoading)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: 8),
+            child: Center(child: SizedBox(width: 20, height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2, color: kTextSecondary))),
+          )
+        else if (_bowlingError != null)
+          Text(_bowlingError!, style: const TextStyle(color: kDanger, fontSize: 14))
+        else ...[
+          Row(children: [
+            Expanded(child: _bowlingStatTile('Total Balls Bowled', '${stats?['totalBalls'] ?? 0}')),
+            const SizedBox(width: 10),
+            Expanded(child: _bowlingStatTile('Equivalent Overs', stats?['oversDisplay'] ?? '0.0')),
+          ]),
+          const SizedBox(height: 10),
+          _bowlingStatTile('Bowling Sessions', '${stats?['sessionCount'] ?? 0}'),
+          const SizedBox(height: 8),
+          const Text(
+            'Equivalent overs for training purposes only — practice deliveries here are not '
+            'distinguished from legal match balls.',
+            style: TextStyle(fontSize: 12, color: kTextMuted, height: 1.35),
+          ),
+        ],
+      ]),
+    );
+  }
+
+  Widget _bowlingStatTile(String label, String value) => Container(
+    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+    decoration: BoxDecoration(color: kCardAlt, borderRadius: BorderRadius.circular(kRadiusSm)),
+    child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+      Text(label, style: const TextStyle(fontSize: 12, color: kTextSecondary)),
+      const SizedBox(height: 2),
+      Text(value, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w700, color: kTextPrimary)),
+    ]),
+  );
+
   Widget _panel({required Widget child, VoidCallback? onTap}) => Material(
     color: kCard,
     shape: RoundedRectangleBorder(
@@ -1179,6 +1321,38 @@ const TextStyle _kLabel = TextStyle(fontSize: 13, fontWeight: FontWeight.w500, c
 
 /// Tabular figures so numbers line up.
 const List<FontFeature> _kTabular = [FontFeature.tabularFigures()];
+
+/// A tappable field that looks like a standard input but opens a date
+/// picker instead of a keyboard — same visual language as the app's real
+/// text fields (InputDecorationTheme), reused here rather than inventing a
+/// new look for "this one is a date".
+class _DatePickerField extends StatelessWidget {
+  final String label;
+  final DateTime value;
+  final String formatted;
+  final VoidCallback onTap;
+  const _DatePickerField({
+    required this.label,
+    required this.value,
+    required this.formatted,
+    required this.onTap,
+  });
+
+  @override
+  Widget build(BuildContext context) {
+    return InkWell(
+      borderRadius: BorderRadius.circular(kRadiusSm),
+      onTap: onTap,
+      child: InputDecorator(
+        decoration: InputDecoration(
+          labelText: label,
+          suffixIcon: const Icon(Icons.calendar_today_outlined, size: 18, color: kTextSecondary),
+        ),
+        child: Text(formatted, style: const TextStyle(fontSize: 15, color: kTextPrimary)),
+      ),
+    );
+  }
+}
 
 /// Status = a dot in the status colour + the word in neutral text.
 class _StatusDot extends StatelessWidget {
