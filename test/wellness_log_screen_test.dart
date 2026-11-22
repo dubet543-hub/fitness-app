@@ -215,6 +215,62 @@ void main() {
     expect(find.text('Open wellness log'), findsOneWidget);
   });
 
+  group('Automatic Sleep Duration — fell-asleep/woke-up date pickers', () {
+    String usDate(DateTime d) => '${d.month}/${d.day}/${d.year}';
+
+    testWidgets('date tiles render with sensible fell-asleep (yesterday) / woke-up (today) defaults',
+        (t) async {
+      await pumpWellness(t);
+
+      expect(find.text('Fell asleep — date'), findsOneWidget);
+      expect(find.text('Woke up — date'), findsOneWidget);
+      // No warning on the untouched defaults — a normal overnight night.
+      expect(
+        find.text('Woke-up time must be after fell-asleep time, within 24 hours. Check the dates above.'),
+        findsNothing,
+      );
+    });
+
+    testWidgets('picking an earlier woke-up date than fell-asleep surfaces the validation warning',
+        (t) async {
+      await pumpWellness(t);
+
+      final earlier = DateTime.now().subtract(const Duration(days: 3));
+
+      await tapText(t, 'Woke up — date');
+      await t.pumpAndSettle();
+
+      // Switch the date picker from calendar to text-input entry mode, so
+      // the date can be set directly without navigating calendar months.
+      final editIcon = find.byIcon(Icons.edit_outlined).evaluate().isNotEmpty
+          ? find.byIcon(Icons.edit_outlined)
+          : find.byIcon(Icons.edit);
+      await t.tap(editIcon.first);
+      await t.pumpAndSettle();
+
+      // The underlying form page stays mounted beneath the dialog route, so
+      // scope the finder to the dialog itself rather than matching one of
+      // the wellness form's own TextFields.
+      final dialogTextField = find.descendant(
+        of: find.byType(Dialog),
+        matching: find.byType(TextField),
+      );
+      await t.enterText(dialogTextField.first, usDate(earlier));
+      await t.pumpAndSettle();
+      await tapText(t, 'OK');
+      await t.pumpAndSettle();
+      drainKnownOverflow(t);
+
+      // The woke-up date tile now shows the earlier date, strictly before
+      // the (untouched) fell-asleep default of yesterday — an implausible
+      // pair the inline warning must catch.
+      expect(
+        find.text('Woke-up time must be after fell-asleep time, within 24 hours. Check the dates above.'),
+        findsOneWidget,
+      );
+    });
+  });
+
   group('Representative device sizes', () {
     for (final size in [const Size(360, 5200), const Size(414, 5300)]) {
       testWidgets(

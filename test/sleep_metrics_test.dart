@@ -210,6 +210,127 @@ void main() {
     });
   });
 
+  group('Automatic Sleep Duration — real fellAsleepAt/wokeUpAt instants', () {
+    test('11:00 PM to 7:00 AM next day = 8 hours (480 minutes)', () {
+      final n = SleepNight(
+        d: 'x',
+        timeToBed: hm(22, 30),
+        fellAsleep: hm(23, 0),
+        wokeUp: hm(7, 0),
+        outOfBed: hm(7, 0),
+        fellAsleepAt: DateTime(2026, 11, 1, 23, 0),
+        wokeUpAt: DateTime(2026, 11, 2, 7, 0),
+      );
+      expect(n.sleepMinutes, 480);
+      expect(n.sleepMinutesFromInstants, isTrue);
+    });
+
+    test('10:30 PM to 6:15 AM next day = 7 hours 45 minutes (465 minutes)', () {
+      final n = SleepNight(
+        d: 'x',
+        timeToBed: hm(22, 0),
+        fellAsleep: hm(22, 30),
+        wokeUp: hm(6, 15),
+        outOfBed: hm(6, 15),
+        fellAsleepAt: DateTime(2026, 11, 1, 22, 30),
+        wokeUpAt: DateTime(2026, 11, 2, 6, 15),
+      );
+      expect(n.sleepMinutes, 465);
+    });
+
+    test('12:15 AM to 8:00 AM same day = 7 hours 45 minutes (465 minutes)', () {
+      final n = SleepNight(
+        d: 'x',
+        timeToBed: hm(0, 0),
+        fellAsleep: hm(0, 15),
+        wokeUp: hm(8, 0),
+        outOfBed: hm(8, 0),
+        fellAsleepAt: DateTime(2026, 11, 2, 0, 15),
+        wokeUpAt: DateTime(2026, 11, 2, 8, 0),
+      );
+      expect(n.sleepMinutes, 465);
+    });
+
+    test('subtracts a recorded disturbance from the instant-based span', () {
+      final n = SleepNight(
+        d: 'x',
+        timeToBed: hm(22, 30),
+        fellAsleep: hm(23, 0),
+        wokeUp: hm(7, 0),
+        outOfBed: hm(7, 0),
+        awakeMinutes: 30,
+        fellAsleepAt: DateTime(2026, 11, 1, 23, 0),
+        wokeUpAt: DateTime(2026, 11, 2, 7, 0),
+      );
+      expect(n.sleepMinutes, 450); // 480 - 30
+    });
+
+    test('falls back to the legacy clock-only formula when instants are absent', () {
+      final n = SleepNight(
+        d: 'x',
+        timeToBed: hm(22, 30),
+        fellAsleep: hm(23, 0),
+        wokeUp: hm(7, 0),
+        outOfBed: hm(7, 0),
+      );
+      expect(n.sleepMinutesFromInstants, isFalse);
+      expect(n.sleepMinutes, 480); // identical legacy wraparound result
+    });
+
+    test('falls back when woke-up is at/before fell-asleep (implausible pair)', () {
+      final n = SleepNight(
+        d: 'x',
+        timeToBed: hm(22, 30),
+        fellAsleep: hm(23, 0),
+        wokeUp: hm(7, 0),
+        outOfBed: hm(7, 0),
+        fellAsleepAt: DateTime(2026, 11, 2, 7, 0),
+        wokeUpAt: DateTime(2026, 11, 1, 23, 0), // reversed/corrupt
+      );
+      expect(n.sleepMinutesFromInstants, isFalse);
+      expect(n.sleepMinutes, 480); // legacy path, not a negative duration
+    });
+
+    test('falls back when the instant span exceeds kMaxSleepMinutes', () {
+      final n = SleepNight(
+        d: 'x',
+        timeToBed: hm(22, 30),
+        fellAsleep: hm(23, 0),
+        wokeUp: hm(7, 0),
+        outOfBed: hm(7, 0),
+        fellAsleepAt: DateTime(2026, 11, 1, 0, 0),
+        wokeUpAt: DateTime(2026, 11, 3, 1, 0), // 49h — implausible
+      );
+      expect(n.sleepMinutesFromInstants, isFalse);
+    });
+
+    test('instants win over disagreeing legacy clock fields', () {
+      final n = SleepNight(
+        d: 'x',
+        timeToBed: hm(22, 0),
+        fellAsleep: hm(22, 0), // legacy span would be 11h to 09:00
+        wokeUp: hm(9, 0),
+        outOfBed: hm(9, 0),
+        fellAsleepAt: DateTime(2026, 11, 1, 23, 0),
+        wokeUpAt: DateTime(2026, 11, 2, 7, 0), // instants say 8h
+      );
+      expect(n.sleepMinutes, 480);
+    });
+
+    test('nightFromLog threads the instants through unchanged', () {
+      final n = nightFromLog(
+        d: 'x',
+        timeToBed: hm(22, 30),
+        latencyMinutes: 30,
+        wokeUp: hm(7, 0),
+        fellAsleepAt: DateTime(2026, 11, 1, 23, 0),
+        wokeUpAt: DateTime(2026, 11, 2, 7, 0),
+      );
+      expect(n.sleepMinutes, 480);
+      expect(n.sleepMinutesFromInstants, isTrue);
+    });
+  });
+
   group('nightFromLog', () {
     test('derives fell-asleep from bedtime plus latency', () {
       final n = nightFromLog(

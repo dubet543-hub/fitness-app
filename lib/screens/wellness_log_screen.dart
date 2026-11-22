@@ -30,6 +30,15 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
   TimeOfDay _sleepTime    = const TimeOfDay(hour: 22, minute: 20);
   TimeOfDay _wakeUpTime   = const TimeOfDay(hour: 6,  minute: 0);
   TimeOfDay _outOfBedTime = const TimeOfDay(hour: 6,  minute: 10);
+  // Dates for the two instants that drive Calculated Sleep Duration — a
+  // typical night falls asleep the day before it wakes up, hence the
+  // defaults, but both are independently user-adjustable (same-day naps,
+  // late logging, etc.).
+  final DateTime _defaultFellAsleepDate =
+      DateUtils.dateOnly(DateTime.now()).subtract(const Duration(days: 1));
+  final DateTime _defaultWokeUpDate = DateUtils.dateOnly(DateTime.now());
+  late DateTime _fellAsleepDate = _defaultFellAsleepDate;
+  late DateTime _wokeUpDate = _defaultWokeUpDate;
   bool      _disturbances = false;
   final _disturbanceCtrl        = TextEditingController();
   final _disturbanceMinutesCtrl = TextEditingController();
@@ -82,6 +91,8 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
       _sleepTime    != _defaultSleepTime ||
       _wakeUpTime   != _defaultWakeUpTime ||
       _outOfBedTime != _defaultOutOfBedTime ||
+      _fellAsleepDate != _defaultFellAsleepDate ||
+      _wokeUpDate     != _defaultWokeUpDate ||
       _disturbances ||
       _disturbanceCtrl.text.isNotEmpty ||
       _disturbanceMinutesCtrl.text.isNotEmpty ||
@@ -124,6 +135,26 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
 
   int _mins(TimeOfDay t) => t.hour * 60 + t.minute;
 
+  /// The real fell-asleep/woke-up instants (date + time combined) —
+  /// authoritative for Calculated Sleep Duration, correct across a midnight
+  /// or DST crossing with no wraparound math (SleepNight prefers these over
+  /// the legacy clock-only fields; see sleep_metrics.dart).
+  DateTime get _fellAsleepAt => DateTime(
+      _fellAsleepDate.year, _fellAsleepDate.month, _fellAsleepDate.day,
+      _sleepTime.hour, _sleepTime.minute);
+  DateTime get _wokeUpAt => DateTime(
+      _wokeUpDate.year, _wokeUpDate.month, _wokeUpDate.day,
+      _wakeUpTime.hour, _wakeUpTime.minute);
+
+  /// False for an implausible pair (woke up at/before fell asleep, or a
+  /// span beyond [kMaxSleepMinutes]) — surfaced as an inline warning so the
+  /// athlete can fix the dates before saving, rather than silently falling
+  /// back to the legacy clock-only calculation.
+  bool get _instantsValid {
+    final diff = _wokeUpAt.difference(_fellAsleepAt).inMinutes;
+    return diff > 0 && diff <= kMaxSleepMinutes;
+  }
+
   /// Tonight's sleep expressed via the shared sheet formulae, so the log
   /// screen's duration/time-in-bed/efficiency figures stay identical to the
   /// Sleep Monitor's and to whatever the dashboard recomputes them into.
@@ -134,10 +165,18 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
         wokeUp:       _mins(_wakeUpTime),
         outOfBed:     _mins(_outOfBedTime),
         awakeMinutes: _disturbances ? (int.tryParse(_disturbanceMinutesCtrl.text) ?? 0) : 0,
+        fellAsleepAt: _fellAsleepAt,
+        wokeUpAt:     _wokeUpAt,
       );
 
   String _fmt(TimeOfDay t) =>
       '${t.hour.toString().padLeft(2, '0')}:${t.minute.toString().padLeft(2, '0')}';
+
+  static const _monthAbbr = [
+    'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+    'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec',
+  ];
+  String _fmtDate(DateTime d) => '${d.day} ${_monthAbbr[d.month - 1]}';
 
   String _fmt12(TimeOfDay t) {
     final hour12 = t.hourOfPeriod == 0 ? 12 : t.hourOfPeriod;
@@ -181,12 +220,48 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
     });
   }
 
+  Future<void> _pickDate({required bool fellAsleep}) async {
+    final current = fellAsleep ? _fellAsleepDate : _wokeUpDate;
+    final today = DateUtils.dateOnly(DateTime.now());
+    final picked = await showDatePicker(
+      context: context,
+      initialDate: current,
+      firstDate: DateTime(today.year - 2),
+      // A wake-up/fell-asleep date one day ahead covers logging a night that
+      // started just before midnight local time on a device slightly behind.
+      lastDate: today.add(const Duration(days: 1)),
+      builder: (ctx, child) => Theme(
+        data: Theme.of(ctx).copyWith(
+          colorScheme: ColorScheme.dark(
+            primary: kAccent,
+            surface: kSurface,
+            onSurface: kTextPrimary,
+          ),
+        ),
+        child: child!,
+      ),
+    );
+    if (picked == null) return;
+    setState(() {
+      if (fellAsleep) {
+        _fellAsleepDate = DateUtils.dateOnly(picked);
+      } else {
+        _wokeUpDate = DateUtils.dateOnly(picked);
+      }
+    });
+  }
+
   Future<void> _submit() async {
     if (!await LocalLogStore.dailyLogsConsent()) {
       if (mounted) {
         setState(() => _error =
             'Daily logs are turned off. Enable them in Privacy & Security settings to save.');
       }
+      return;
+    }
+    if (!_instantsValid) {
+      setState(() => _error =
+          'Woke-up time must be after fell-asleep time, within 24 hours. Check the dates above.');
       return;
     }
     setState(() { _submitting = true; _error = null; });
@@ -200,6 +275,11 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
         'sleepFellAsleep':  _fmt(_sleepTime),
         'sleepWakeUpTime':  _fmt(_wakeUpTime),
         'sleepOutOfBedTime': _fmt(_outOfBedTime),
+        // Real date+time instants — authoritative server-side for Calculated
+        // Sleep Duration (see TrainingSession.js's computeSleepMetrics).
+        // Sent in UTC so the server never has to guess this device's zone.
+        'sleepFellAsleepAt': _fellAsleepAt.toUtc().toIso8601String(),
+        'sleepWokeUpAt':     _wokeUpAt.toUtc().toIso8601String(),
         'sleepTimeInBedMinutes': _night.timeInBedMinutes,
         'sleepMinutes':          _night.sleepMinutes,
         'sleepEfficiency':       (_night.efficiency * 100).roundToDouble() / 100,
@@ -315,6 +395,25 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
             ],
           ),
           const SizedBox(height: 12),
+          // Which calendar dates the fell-asleep/wake-up times above fall
+          // on — needed so Calculated Sleep Duration is a real date+time
+          // span, correct overnight, rather than a time-only guess.
+          Row(
+            children: [
+              Expanded(child: _DatePickerTile(
+                label: 'Fell asleep — date',
+                value: _fmtDate(_fellAsleepDate),
+                onTap: () => _pickDate(fellAsleep: true),
+              )),
+              const SizedBox(width: 12),
+              Expanded(child: _DatePickerTile(
+                label: 'Woke up — date',
+                value: _fmtDate(_wokeUpDate),
+                onTap: () => _pickDate(fellAsleep: false),
+              )),
+            ],
+          ),
+          const SizedBox(height: 12),
           // Wake-up / Out of bed
           Row(
             children: [
@@ -331,10 +430,17 @@ class _WellnessLogScreenState extends State<WellnessLogScreen> {
               )),
             ],
           ),
+          if (!_instantsValid) ...[
+            const SizedBox(height: 12),
+            const Text(
+              'Woke-up time must be after fell-asleep time, within 24 hours. Check the dates above.',
+              style: TextStyle(fontSize: 12.5, color: kDanger, fontWeight: FontWeight.w500),
+            ),
+          ],
           const SizedBox(height: 12),
           // Derived figures (read-only)
           _Group(children: [
-            _ValueRow(label: 'Sleep time',       value: formatHhMm(_night.sleepMinutes)),
+            _ValueRow(label: 'Calculated Sleep Duration', value: formatHhMm(_night.sleepMinutes)),
             _ValueRow(label: 'Time in bed',      value: formatHhMm(_night.timeInBedMinutes)),
             _ValueRow(label: 'Sleep efficiency', value: '${(_night.efficiency * 100).toStringAsFixed(0)}%'),
           ]),
@@ -742,6 +848,43 @@ class _TimePickerTile extends StatelessWidget {
   Widget build(BuildContext context) => Semantics(
     button: true,
     label: '$label, $value. Change time',
+    excludeSemantics: true,
+    child: Material(
+      color: kCard,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(kRadiusSm),
+        side: const BorderSide(color: kBorder, width: 0.6),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: InkWell(
+        onTap: () { hapticSelect(); onTap(); },
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(14, 12, 14, 14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(label, style: const TextStyle(fontSize: 13, color: kTextSecondary, fontWeight: FontWeight.w500)),
+              const SizedBox(height: 4),
+              Text(value, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.w600, color: kTextPrimary, letterSpacing: -0.4)),
+            ],
+          ),
+        ),
+      ),
+    ),
+  );
+}
+
+/// Same card as [_TimePickerTile], for picking a calendar date instead.
+class _DatePickerTile extends StatelessWidget {
+  final String label;
+  final String value;
+  final VoidCallback onTap;
+  const _DatePickerTile({required this.label, required this.value, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) => Semantics(
+    button: true,
+    label: '$label, $value. Change date',
     excludeSemantics: true,
     child: Material(
       color: kCard,

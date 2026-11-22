@@ -403,6 +403,8 @@ class AthleteMetricsService {
         // everywhere sleep data is displayed (Sleep Monitor, dashboard card)
         // even though the wellness log's own preview subtracted it correctly.
         awakeMinutes: p._num('sleepDisturbanceMinutes').round(),
+        fellAsleepAt: _parseInstant(p.raw['sleepFellAsleepAt']),
+        wokeUpAt: _parseInstant(p.raw['sleepWokeUpAt']),
       ));
     }
 
@@ -494,4 +496,11 @@ int? _clockMinutes(dynamic raw) {
   final m = int.tryParse(parts[1]);
   if (h == null || m == null || h < 0 || h > 23 || m < 0 || m > 59) return null;
   return h * 60 + m;
+}
+
+/// Parses an ISO instant (sleepFellAsleepAt/sleepWokeUpAt); null when absent
+/// or malformed, so SleepNight falls back to the legacy clock-only path.
+DateTime? _parseInstant(dynamic raw) {
+  if (raw is! String || raw.isEmpty) return null;
+  return DateTime.tryParse(raw);
 }

@@ -15,6 +15,17 @@ const trainingSessionSchema = new mongoose.Schema({
   sleepFellAsleep:  { type: String }, // "HH:MM" 24h format
   sleepWakeUpTime:  { type: String }, // "HH:MM" 24h format
   sleepOutOfBedTime: { type: String }, // "HH:MM" 24h format
+  // Automatic Sleep Duration — real date+time instants (UTC), not just a
+  // time-of-day. Additive: existing sleepFellAsleep/sleepWakeUpTime
+  // ("HH:MM", no date) are untouched for historical records and any
+  // client that hasn't sent these yet. When BOTH of these are present,
+  // they are the authoritative source for sleepMinutes/sleepDuration
+  // (computeSleepMetrics below prefers them) — an ordinary instant
+  // difference, so correct across a calendar-day crossing AND a DST
+  // transition without any manual wraparound math, unlike the legacy
+  // HH:MM fields (which have no date or timezone to be DST-aware with).
+  sleepFellAsleepAt: { type: Date },
+  sleepWokeUpAt:     { type: Date },
   sleepDisturbances:       { type: Boolean, default: false },
   sleepDisturbanceDetails: { type: String },
   sleepDisturbanceMinutes: { type: Number },
@@ -116,6 +127,34 @@ function wrapMinutes(diff) {
   return ((diff % 1440) + 1440) % 1440;
 }
 
+// Automatic Sleep Duration — real date+time instants, never a manually
+// supplied total. A plain instant difference is correct across a calendar-
+// day crossing AND a DST transition without any wraparound math (unlike
+// the legacy HH:MM fields below, which have no date/timezone to be DST-
+// aware with) — both inputs are UTC Date objects, so the subtraction is
+// just milliseconds regardless of what wall-clock time either side reads
+// in any particular zone.
+//
+// Returns null (not a thrown error) for an implausible pair — a negative
+// duration (woke up before falling asleep) or one beyond MAX_SLEEP_HOURS
+// — so the caller falls back to the legacy HH:MM computation rather than
+// trusting a corrupt/misordered timestamp pair.
+const MAX_SLEEP_HOURS = 24;
+
+function sleepMinutesFromInstants(fellAsleepAt, wokeUpAt, disturbanceMinutes) {
+  if (!fellAsleepAt || !wokeUpAt) return null;
+  const fell = new Date(fellAsleepAt);
+  const woke = new Date(wokeUpAt);
+  if (Number.isNaN(fell.getTime()) || Number.isNaN(woke.getTime())) return null;
+
+  const diffMinutes = (woke.getTime() - fell.getTime()) / 60000;
+  if (diffMinutes <= 0) return null; // implausible — never trust a negative/zero duration
+  if (diffMinutes > MAX_SLEEP_HOURS * 60) return null; // implausible — cap rather than silently accept
+
+  const awake = disturbanceMinutes || 0;
+  return Math.max(0, Math.round(diffMinutes - awake));
+}
+
 // Mirrors SleepNight in lib/services/sleep_metrics.dart: sleep time, time in
 // bed and efficiency all derive from the same four clocks so this stays the
 // authoritative calculation regardless of what (if anything) the client sent.
@@ -130,8 +169,17 @@ function computeSleepMetrics(doc) {
   const outOfBed   = toMinutes(doc.sleepOutOfBedTime) ?? wokeUp;
   const awakeMinutes = doc.sleepDisturbances ? (doc.sleepDisturbanceMinutes || 0) : 0;
 
-  const sleepMinutes = Math.max(0, Math.min(1440,
-    wrapMinutes(wokeUp - fellAsleep) - awakeMinutes));
+  // Automatic Sleep Duration: prefer the real date+time instants when both
+  // are present and plausible — never a manually supplied total, and
+  // never trusted over what the timestamps themselves say. Falls back to
+  // the legacy HH:MM-wraparound calculation otherwise, so every existing
+  // historical record (which has no sleepFellAsleepAt/sleepWokeUpAt at
+  // all) computes exactly as it always did.
+  const instantMinutes = sleepMinutesFromInstants(doc.sleepFellAsleepAt, doc.sleepWokeUpAt, awakeMinutes);
+  const sleepMinutes = instantMinutes !== null
+    ? Math.min(1440, instantMinutes)
+    : Math.max(0, Math.min(1440, wrapMinutes(wokeUp - fellAsleep) - awakeMinutes));
+
   const timeInBedMinutes = wrapMinutes(outOfBed - timeToBed);
   const efficiency = timeInBedMinutes > 0
     ? Math.round((sleepMinutes / timeInBedMinutes) * 100 * 100) / 100
@@ -181,3 +229,9 @@ trainingSessionSchema.pre('save', function (next) {
 });
 
 module.exports = mongoose.model('TrainingSession', trainingSessionSchema);
+// Exported for direct, DB-free unit testing (pre('save') hooks only run on
+// a real .save() call) — same pattern as models/User.js's own exported
+// pure helpers.
+module.exports.sleepMinutesFromInstants = sleepMinutesFromInstants;
+module.exports.computeSleepMetrics = computeSleepMetrics;
+module.exports.parseSleepDuration = parseSleepDuration;
