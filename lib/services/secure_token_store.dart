@@ -55,11 +55,22 @@ class _FlutterSecureStore implements SecureStore {
   // A platform secure-storage call that never gets a response (a stuck
   // Keychain/Keystore call, or simply no platform implementation present)
   // must never hang sign-in or session restore indefinitely — bounded the
-  // same way ApiService bounds its own network calls. A real device
-  // reading/writing a handful of bytes from Keychain/Keystore takes
-  // single-digit milliseconds, so this margin is generous without being
-  // so long it'd be noticeable if ever actually hit.
-  static const _timeout = Duration(seconds: 1);
+  // same way ApiService bounds its own network calls.
+  //
+  // Real-device finding (Step 20C.2 QA, Vivo V2118, 2 GB RAM, Android 12):
+  // 1 second was tuned assuming "single-digit milliseconds" Keystore
+  // access, which held on faster hardware but not here — a cold app start
+  // on this device has the Dart VM, Impeller/OpenGL and the Keystore's own
+  // first unlock all contending for the CPU at once, and Android's
+  // EncryptedSharedPreferences read took long enough under that load to
+  // hit the old 1s timeout, which getToken() then silently treats as "no
+  // token" (by design, so a transient read failure never blocks sign-in
+  // entirely) — the practical effect was every app restart silently
+  // signing the athlete out despite a valid, correctly-stored token
+  // sitting right there on disk. 5s is still bounded (never hangs
+  // indefinitely) but gives a slow device's Keystore enough room to
+  // actually finish instead of being treated as a failure.
+  static const _timeout = Duration(seconds: 5);
 
   @override
   Future<void> write(String key, String value) =>

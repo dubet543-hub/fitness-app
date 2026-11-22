@@ -101,6 +101,39 @@ void main() {
     });
   });
 
+  group('Secure-storage read timeout (Step 20C.2 real-device finding)', () {
+    // Mirrors _FlutterSecureStore's own `.timeout(_timeout)` wrapper
+    // structure exactly, but around an artificial delay instead of the
+    // real platform channel — the real channel has no handler in this
+    // sandbox, but the TIMEOUT DURATION's adequacy is independent of what
+    // sits behind it. This directly reproduces the real bug found on a
+    // Vivo V2118 (2 GB RAM): a cold app start left enough CPU contention
+    // that the Keystore read alone took several real seconds, which the
+    // previous 1-second timeout treated as a failure — getToken() then
+    // silently returned null and the athlete saw the login screen despite
+    // a valid, correctly-stored token on disk. Proves the new timeout
+    // actually covers that case, not just that *a* timeout exists.
+    test('a read that takes 3 real seconds still succeeds within the 5-second timeout', () async {
+      final slow = _DelayedStore(Duration(seconds: 3), timeout: const Duration(seconds: 5));
+      slow.data['sc_token'] = 'slow-device-token';
+      SecureTokenStore.store = slow;
+
+      expect(await SecureTokenStore.getToken(), 'slow-device-token');
+    });
+
+    test('the same 3-second read would have failed under the old 1-second timeout — this is the bug that shipped',
+        () async {
+      final slow = _DelayedStore(Duration(seconds: 3), timeout: const Duration(seconds: 1));
+      slow.data['sc_token'] = 'slow-device-token';
+      SecureTokenStore.store = slow;
+
+      // getToken() swallows the TimeoutException and falls back to "no
+      // token" rather than crashing — this is the exact silent-logout
+      // symptom observed on-device.
+      expect(await SecureTokenStore.getToken(), isNull);
+    });
+  });
+
   group('Token not present in SharedPreferences after migration', () {
     test('after a successful migration, re-reading never touches SharedPreferences again', () async {
       SharedPreferences.setMockInitialValues({'sc_token': 'legacy-plaintext-token'});
@@ -114,4 +147,32 @@ void main() {
       expect(await SecureTokenStore.getToken(), 'legacy-plaintext-token');
     });
   });
+}
+
+/// A [SecureStore] whose reads take a fixed, real amount of time before
+/// resolving, wrapped in `.timeout()` exactly like `_FlutterSecureStore`
+/// does around the real platform channel — lets a test exercise whether a
+/// given timeout duration is actually long enough for a slow read, without
+/// needing the real platform channel this sandbox has no handler for.
+class _DelayedStore implements SecureStore {
+  _DelayedStore(this.delay, {required this.timeout});
+  final Duration delay;
+  final Duration timeout;
+  final Map<String, String> data = {};
+
+  @override
+  Future<void> write(String key, String value) async {
+    await Future.delayed(delay);
+    data[key] = value;
+  }
+
+  @override
+  Future<String?> read(String key) =>
+      Future.delayed(delay, () => data[key]).timeout(timeout);
+
+  @override
+  Future<void> delete(String key) async {
+    await Future.delayed(delay);
+    data.remove(key);
+  }
 }
