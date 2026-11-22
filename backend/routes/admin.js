@@ -31,11 +31,45 @@ if (process.env.ENABLE_MOTION_LAB_MIGRATION === 'true') {
 // ── Athletes ───────────────────────────────────────────────────────────────────
 
 // GET /api/admin/athletes
+//
+// Step 22 — optionally accepts `search` (matches name, email, or cricket
+// full name/mobile number), `role` (cricketProfile.primaryRole), `level`
+// (cricketProfile.playingLevel), and `page`/`limit` for pagination. All
+// are optional and additive: a call with none of them (the existing admin
+// frontend's current call site, AdminPage.jsx) behaves EXACTLY as before
+// — same query, same plain-array response shape. Only once `page` is
+// explicitly passed does the response become the paginated/wrapped shape,
+// so nothing already deployed can be broken by this.
 router.get('/athletes', async (req, res) => {
   try {
-    const athletes = await User.find({ role: 'athlete' })
-      .select('-password')
-      .sort({ createdAt: -1 });
+    const query = { role: 'athlete' };
+
+    const search = typeof req.query.search === 'string' ? req.query.search.trim() : '';
+    if (search) {
+      const rx = new RegExp(search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i');
+      query.$or = [
+        { name: rx }, { email: rx },
+        { 'cricketProfile.fullName': rx }, { 'cricketProfile.mobileNumber': rx },
+      ];
+    }
+    if (typeof req.query.role === 'string' && req.query.role) {
+      query['cricketProfile.primaryRole'] = req.query.role;
+    }
+    if (typeof req.query.level === 'string' && req.query.level) {
+      query['cricketProfile.playingLevel'] = req.query.level;
+    }
+
+    const paginated = req.query.page !== undefined;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(100, Math.max(1, parseInt(req.query.limit, 10) || 20));
+
+    let dbQuery = User.find(query).select('-password').sort({ createdAt: -1 });
+    let total;
+    if (paginated) {
+      total = await User.countDocuments(query);
+      dbQuery = dbQuery.skip((page - 1) * limit).limit(limit);
+    }
+    const athletes = await dbQuery;
 
     // One batched lookup for every athlete's subscription state (list chips).
     const subSummaries = await adminSubscriptions.summariseAll(athletes.map((a) => a._id));
@@ -54,7 +88,9 @@ router.get('/athletes', async (req, res) => {
         flagged:           readinessPct != null ? M.isFlagged({ readinessPercent: readinessPct }) : false,
       };
     }));
-    res.json(withStats);
+
+    if (!paginated) return res.json(withStats);
+    res.json({ athletes: withStats, total, page, pages: Math.max(1, Math.ceil(total / limit)) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

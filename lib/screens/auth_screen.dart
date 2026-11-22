@@ -9,6 +9,7 @@ import '../services/entitlements.dart';
 import '../services/local_log_store.dart';
 import '../services/social_auth.dart';
 import '../widgets/common_widgets.dart';
+import 'cricket_player_details_screen.dart';
 import 'legal_consent_gate.dart';
 import 'legal_pages.dart';
 import 'login_screen.dart';
@@ -144,6 +145,21 @@ class _AuthScreenState extends State<AuthScreen> {
     if (_user != null && _needsLegal) {
       return LegalConsentGate(
         onAccepted: () => setState(() => _needsLegal = false),
+        onSignOut: _signOut,
+      );
+    }
+    // Step 22 — mandatory Cricket Player Details. profileComplete is always
+    // server-computed (see User.cricketProfileComplete on the backend) and
+    // re-arrives fresh on every login/register/restore via /me, so there is
+    // no local-only flag here to go stale or be bypassed by a restart —
+    // _user itself IS the source of truth. Checked AFTER the legal gate
+    // (accepting Terms/Privacy is the one thing that has to come first) and
+    // BEFORE MainShell ever builds, the same blocking pattern as that gate.
+    if (_user != null && !_user!.profileComplete) {
+      return CricketPlayerDetailsScreen(
+        email: _user!.email,
+        existing: _user!.cricketProfile,
+        onSaved: (updated) => setState(() => _user = updated),
         onSignOut: _signOut,
       );
     }

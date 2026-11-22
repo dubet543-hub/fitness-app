@@ -54,6 +54,12 @@ class ApiUser {
   final String role;
   final String? sport;
   final String? photoUrl;
+  // Step 22 — server-computed only (see User.cricketProfileComplete on the
+  // backend); this value is never written back to the server as-is, and
+  // nothing in this app ever sets it directly — it only ever arrives as
+  // part of a server response (login/register/me/cricket-profile save).
+  final bool profileComplete;
+  final Map<String, dynamic>? cricketProfile;
 
   const ApiUser({
     required this.id,
@@ -62,6 +68,8 @@ class ApiUser {
     required this.role,
     this.sport,
     this.photoUrl,
+    this.profileComplete = false,
+    this.cricketProfile,
   });
 
   factory ApiUser.fromJson(Map<String, dynamic> j) => ApiUser(
@@ -71,7 +79,24 @@ class ApiUser {
         role:     j['role']     as String,
         sport:    j['sport']    as String?,
         photoUrl: j['photoUrl'] as String?,
+        // Absent on older cached copies (pre-Step 22) — treated as
+        // "not yet known to be complete", which correctly routes an
+        // upgrading device through the gate once, not as a bypass.
+        profileComplete: j['profileComplete'] as bool? ?? false,
+        cricketProfile:  j['cricketProfile'] as Map<String, dynamic>?,
       );
+}
+
+/// Thrown by [ApiService.saveCricketProfile] when the backend rejects the
+/// submission with per-field errors (keyed exactly like the form's own
+/// field names, e.g. 'primaryRole', 'dateOfBirth') — lets the Cricket
+/// Player Details screen show each error next to its own field instead of
+/// one generic banner.
+class CricketProfileValidationException implements Exception {
+  final Map<String, String> fields;
+  const CricketProfileValidationException(this.fields);
+  @override
+  String toString() => 'CricketProfileValidationException($fields)';
 }
 
 /// Read-only view of the runtime configuration loaded at startup, for settings
@@ -257,6 +282,7 @@ class ApiService {
     await prefs.setString(_userKey, jsonEncode({
       'id': user.id, 'name': user.name, 'email': user.email,
       'role': user.role, 'sport': user.sport, 'photoUrl': user.photoUrl,
+      'profileComplete': user.profileComplete, 'cricketProfile': user.cricketProfile,
     }));
   }
 
@@ -472,6 +498,7 @@ class ApiService {
     final res = await _send(http.get(uri, headers: await _authHeaders()), timeout: _bulkRequestTimeout);
     if (res.statusCode != 200)
       throw Exception(_body(res)['error'] ?? 'Failed to fetch sessions');
+
     final list = jsonDecode(res.body) as List<dynamic>;
     return list.cast<Map<String, dynamic>>();
   }
@@ -686,6 +713,37 @@ class ApiService {
     if (res.statusCode != 200)
       throw Exception(_body(res)['error'] ?? 'Failed to update profile');
     final user = ApiUser.fromJson(_body(res));
+    await saveUser(user);
+    return user;
+  }
+
+  /// PUT /api/auth/cricket-profile — saves the mandatory Cricket Player
+  /// Details collected right after login/registration (Step 22). Submits
+  /// the whole form every time (never a partial update — see the backend
+  /// handler's own comment for why), and the returned profileComplete is
+  /// the server's authoritative recomputation, not a value this method
+  /// invents — the caller must branch on THAT, not assume success means
+  /// complete.
+  ///
+  /// Throws [CricketProfileValidationException] on a 400 with per-field
+  /// errors, so the form can show them inline instead of one generic
+  /// error banner.
+  static Future<ApiUser> saveCricketProfile(Map<String, dynamic> profile) async {
+    final res = await _send(http.put(
+      Uri.parse('$_baseUrl/auth/cricket-profile'),
+      headers: await _authHeaders(),
+      body: jsonEncode(profile),
+    ));
+    final body = _body(res);
+    if (res.statusCode == 400 && body['fields'] is Map) {
+      throw CricketProfileValidationException(
+        Map<String, String>.from(body['fields'] as Map),
+      );
+    }
+    if (res.statusCode != 200) {
+      throw Exception(body['error'] ?? 'Failed to save cricket player details');
+    }
+    final user = ApiUser.fromJson(body['user'] as Map<String, dynamic>);
     await saveUser(user);
     return user;
   }

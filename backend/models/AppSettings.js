@@ -21,6 +21,18 @@ const appSettingsSchema = new mongoose.Schema({
   motionLabPreviewEmails:  { type: [String], default: ['playreview@solidcoreats.com'] },
   motionLabCooldownDays:   { type: Number, default: 14, min: 1 },
 
+  // Step 22 (key: 'cricketOnboarding') — the mandatory Cricket Player
+  // Details gate. Defaults OFF, same reason as every other feature flag in
+  // this file: shipping this code must change nothing for current users
+  // until an operator deliberately turns it on. While off,
+  // User.cricketProfileComplete() always reports true for every account
+  // (new and existing alike) regardless of what cricketProfile actually
+  // holds, so nobody is gated. Turning it on is the one, explicit,
+  // controlled-rollout action — not a gradual per-cohort mechanism, by
+  // design: simpler, and consistent with how motionLabGeneralRelease
+  // itself is a single switch, not a phased one.
+  cricketOnboardingGateEnabled: { type: Boolean, default: false },
+
   updatedAt: { type: Date, default: Date.now },
 });
 
@@ -44,6 +56,14 @@ appSettingsSchema.statics.motionLab = async function () {
         motionLabCooldownDays: 14,
       },
     },
+    { new: true, upsert: true }
+  );
+};
+
+appSettingsSchema.statics.cricketOnboarding = async function () {
+  return this.findOneAndUpdate(
+    { key: 'cricketOnboarding' },
+    { $setOnInsert: { key: 'cricketOnboarding', cricketOnboardingGateEnabled: false } },
     { new: true, upsert: true }
   );
 };

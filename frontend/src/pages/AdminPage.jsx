@@ -474,8 +474,22 @@ function HeroStat({ label, value, note, noteColor, onClick }) {
   );
 }
 
+// Step 22 — cricket role/level options, kept in sync by hand with the
+// backend's User.CRICKET_ROLES/PLAYING_LEVELS (models/User.js): this is a
+// static admin-UI filter list, not data fetched from the API, so there is
+// no live source to read these from at render time.
+const CRICKET_ROLE_OPTIONS = ['Batsman', 'Bowler', 'All-Rounder', 'Wicketkeeper-Batsman'];
+const PLAYING_LEVEL_OPTIONS = ['Beginner', 'School', 'Academy/Club', 'District', 'State', 'National', 'Professional'];
+
 function AthletesOverview({ roster, recent, loading, filter, onFilter, onOpen, onChanged, onCreate, onReport }) {
   const [query, setQuery] = useState('');
+  // Step 22 — client-side, same as the existing condition filter pills:
+  // the roster is already loaded in full (see the Roster subtitle's own
+  // "{shown.length} of {roster.length}"), so there is no server round-trip
+  // to add here, consistent with how search/condition filtering already
+  // works in this view.
+  const [cricketRole, setCricketRole] = useState('');
+  const [cricketLevel, setCricketLevel] = useState('');
   const [hover, setHover] = useState(null); // { row, col, x, y, a, d, n }
   const boardRef = useRef(null);
   const [busyId, setBusyId] = useState(null);
@@ -505,8 +519,11 @@ function AthletesOverview({ roster, recent, loading, filter, onFilter, onOpen, o
     const q = query.trim().toLowerCase();
     return roster.filter(a =>
       (filter === 'all' ? true : filter === 'inactive' ? !a.active : a.active && a.cond?.key === filter) &&
-      (!q || [a.name, a.email, a.sport].some(v => v?.toLowerCase().includes(q))));
-  }, [roster, query, filter]);
+      (!q || [a.name, a.email, a.sport, a.cricketProfile?.fullName, a.cricketProfile?.mobileNumber]
+        .some(v => v?.toLowerCase?.().includes(q))) &&
+      (!cricketRole || a.cricketProfile?.primaryRole === cricketRole) &&
+      (!cricketLevel || a.cricketProfile?.playingLevel === cricketLevel));
+  }, [roster, query, filter, cricketRole, cricketLevel]);
   const { sorted, sort, toggle } = useSort(shown, ATHLETE_SORT, 'condition', 'asc');
 
   async function toggleActive(a) {
@@ -715,6 +732,20 @@ function AthletesOverview({ roster, recent, loading, filter, onFilter, onOpen, o
               );
             })}
           </div>
+          {/* Step 22 — cricket role/level filters, client-side (see shown's
+              useMemo above), matching the existing filter row's layout. */}
+          <div className="flex gap-2 sm:ml-auto py-2">
+            <select value={cricketRole} onChange={e => setCricketRole(e.target.value)}
+                    aria-label="Filter by cricket role" className="h-9 text-[13px]">
+              <option value="">All roles</option>
+              {CRICKET_ROLE_OPTIONS.map(r => <option key={r} value={r}>{r}</option>)}
+            </select>
+            <select value={cricketLevel} onChange={e => setCricketLevel(e.target.value)}
+                    aria-label="Filter by playing level" className="h-9 text-[13px]">
+              <option value="">All levels</option>
+              {PLAYING_LEVEL_OPTIONS.map(l => <option key={l} value={l}>{l}</option>)}
+            </select>
+          </div>
         </div>
 
         {loading ? <TableSkeleton /> : shown.length === 0 ? (
@@ -725,7 +756,7 @@ function AthletesOverview({ roster, recent, loading, filter, onFilter, onOpen, o
           <div className="overflow-x-auto">
             <table>
               <thead><tr>
-                {[['Athlete', 'name'], ['Condition', 'condition'], [`Load · ${SPARK_DAYS}d`, null], ['ACWR', 'acwr'], ['Readiness', 'readiness'], ['Last session', 'last'], ['', null]]
+                {[['Athlete', 'name'], ['Cricket', null], ['Condition', 'condition'], [`Load · ${SPARK_DAYS}d`, null], ['ACWR', 'acwr'], ['Readiness', 'readiness'], ['Last session', 'last'], ['', null]]
                   .map(([h, k]) => <SortTh key={h || 'actions'} label={h} sortKey={k} sort={sort} onSort={toggle} />)}
               </tr></thead>
               <tbody>
@@ -741,6 +772,18 @@ function AthletesOverview({ roster, recent, loading, filter, onFilter, onOpen, o
                           <div className="text-[13px] text-ts truncate">{a.sport || 'General'}</div>
                         </div>
                       </div>
+                    </td>
+                    <td>
+                      {a.cricketProfile ? (
+                        <div className="min-w-0">
+                          <div className="text-[13px] text-tp truncate">{a.cricketProfile.primaryRole || '—'}</div>
+                          <div className="text-[12px] text-ts truncate">{a.cricketProfile.playingLevel || '—'}</div>
+                        </div>
+                      ) : (
+                        <span className="text-[13px] text-ts" title="No cricket player details on file yet">
+                          {a.profileComplete === false ? 'Incomplete' : '—'}
+                        </span>
+                      )}
                     </td>
                     <td>{a.cond ? <ConditionChip condition={a.active ? a.cond : { ...CONDITION.nodata, label: 'Inactive' }} /> : <Skeleton className="h-4 w-16" />}</td>
                     <td onClick={e => e.stopPropagation()}>{ready && <SparkFor sessions={byAthlete.get(a._id) || []} name={a.name} />}</td>
@@ -767,6 +810,51 @@ function AthletesOverview({ roster, recent, loading, filter, onFilter, onOpen, o
         )}
       </Card>
     </div>
+  );
+}
+
+// Step 22, Phase 5 — read-only. No admin write path for an athlete's own
+// cricket profile exists (or is asked for) here; only the player edits it
+// themselves via the app's mandatory onboarding form.
+function CricketProfileCard({ athlete }) {
+  const p = athlete.cricketProfile;
+  if (!p) {
+    return (
+      <Card title="Cricket Profile">
+        <div className="text-sm text-ts">
+          No cricket player details on file yet.
+          {athlete.profileComplete === false && ' This player has not completed the mandatory onboarding form.'}
+        </div>
+      </Card>
+    );
+  }
+  const rows = [
+    ['Full name', p.fullName],
+    ['Date of birth', p.dateOfBirth ? fmtDate(p.dateOfBirth) : '—'],
+    ['Mobile number', p.mobileNumber],
+    ['Gender', p.gender || '—'],
+    ['City', p.city],
+    ['State', p.state],
+    ['Primary role', p.primaryRole],
+    ['Batting style', p.battingStyle],
+    ['Bowling style', p.bowlingStyle],
+    ['Dominant hand', p.dominantHand || '—'],
+    ['Playing level', p.playingLevel],
+    ['Years of experience', p.yearsOfExperience ?? '—'],
+    ['Club / academy', p.clubAcademyName || '—'],
+  ];
+  return (
+    <Card title="Cricket Profile"
+          subtitle={`Registered ${fmtDate(athlete.createdAt)}${p.updatedAt ? ` · Profile updated ${fmtDate(p.updatedAt)}` : ''}`}>
+      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
+        {rows.map(([l, v]) => (
+          <div key={l} className="card-inset rounded-xl px-3 py-2.5 min-w-0">
+            <div className="text-xs text-ts">{l}</div>
+            <div className="text-[15px] font-semibold text-tp truncate mt-0.5">{v}</div>
+          </div>
+        ))}
+      </div>
+    </Card>
   );
 }
 
@@ -862,6 +950,8 @@ function AthleteDetail({ athlete, onBack, onSession, onAnalytics, initialDay, on
         </div>
       </section>
       {resettingPw && <ResetPasswordDialog athlete={athlete} onClose={() => setResettingPw(false)} />}
+
+      <CricketProfileCard athlete={athlete} />
 
       <ErrorBanner message={error} onRetry={load} />
 

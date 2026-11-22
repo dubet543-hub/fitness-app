@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const bcrypt = require('bcryptjs');
 const User    = require('../models/User');
 const OtpCode = require('../models/OtpCode');
+const AppSettings = require('../models/AppSettings');
 const { authenticate } = require('../middleware/auth');
 const { verifyIdentityToken, SocialAuthConfigError } = require('../utils/socialAuth');
 const { sendOtpEmail, MailerConfigError } = require('../utils/mailer');
@@ -20,6 +21,29 @@ const sign = (user) =>
   jwt.sign({ id: user._id, tokenVersion: user.tokenVersion ?? 0 }, process.env.JWT_SECRET, {
     expiresIn: process.env.JWT_EXPIRES_IN || '7d',
   });
+
+// Step 22 — every sign-in/sign-up route returns the same shape, now
+// including profileComplete (always recomputed from the document itself —
+// see User.cricketProfileComplete) so the Flutter app can decide whether
+// to show the mandatory Cricket Player Details gate immediately, without a
+// second round-trip to /me. cricketProfile is included too so an existing,
+// partially-filled profile can be prefilled right away (Phase 3.3).
+//
+// profileComplete is forced to `true` while the rollout gate
+// (AppSettings 'cricketOnboarding'.cricketOnboardingGateEnabled) is off —
+// the default — so shipping this feature changes nothing for any account
+// until an operator deliberately turns it on. An athlete's real
+// cricketProfile data is still saved/returned either way; only the
+// "you must complete this before continuing" gate itself is switched off.
+const userPayload = async (user) => {
+  const settings = await AppSettings.cricketOnboarding();
+  return {
+    id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl,
+    sport: user.sport,
+    profileComplete: settings.cricketOnboardingGateEnabled ? user.cricketProfileComplete() : true,
+    cricketProfile: user.cricketProfile || null,
+  };
+};
 
 // POST /api/auth/register  — public self-signup (creates an athlete account)
 router.post('/register', registerLimiter, async (req, res) => {
@@ -44,10 +68,7 @@ router.post('/register', registerLimiter, async (req, res) => {
     });
     await startTrial(user._id); // every new user gets the free month
 
-    res.status(201).json({
-      token: sign(user),
-      user:  { id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl },
-    });
+    res.status(201).json({ token: sign(user), user: await userPayload(user) });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
@@ -67,10 +88,7 @@ router.post('/login', loginLimiter, async (req, res) => {
     if (!user.active)
       return res.status(403).json({ error: 'Account deactivated. Contact admin.' });
 
-    res.json({
-      token: sign(user),
-      user:  { id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl },
-    });
+    res.json({ token: sign(user), user: await userPayload(user) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -140,10 +158,7 @@ function federatedRoute(provider) {
       if (!user.email)
         return res.status(400).json({ error: 'No email address available for this account.' });
 
-      res.json({
-        token: sign(user),
-        user:  { id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl },
-      });
+      res.json({ token: sign(user), user: await userPayload(user) });
     } catch (err) {
       // A missing client-ID list is our problem, not the caller's. Log which
       // variable is unset; tell the client only that it is unavailable.
@@ -255,21 +270,153 @@ router.post('/otp/verify', otpVerifyLimiter, async (req, res) => {
     if (!user.active)
       return res.status(403).json({ error: 'Account deactivated. Contact admin.' });
 
-    res.json({
-      token: sign(user),
-      user:  { id: user._id, name: user.name, email: user.email, role: user.role, photoUrl: user.photoUrl },
-    });
+    res.json({ token: sign(user), user: await userPayload(user) });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
+// Step 22 — PUT /api/auth/cricket-profile: saves the mandatory Cricket
+// Player Details collected right after login/registration. Always
+// authenticated against the CALLER's own account (req.user._id) — there is
+// no athleteId in the body or URL, so one player can never write another's
+// profile (same ownership pattern as every other athlete-facing route in
+// this codebase, e.g. routes/motionLab.js).
+//
+// Validates the full set every time, rather than accepting partial
+// updates: the mandatory-onboarding form always submits every required
+// field at once, and requiring all of them on every call means there is
+// no window where a half-written cricketProfile could be read back as
+// "saved" by another request racing this one.
+router.put('/cricket-profile', authenticate, async (req, res) => {
+  try {
+    const body = req.body || {};
+    const errors = {};
+
+    const fullName = typeof body.fullName === 'string' ? body.fullName.trim() : '';
+    if (!fullName) errors.fullName = 'Full name is required';
+
+    let dateOfBirth = null;
+    if (!body.dateOfBirth) {
+      errors.dateOfBirth = 'Date of birth is required';
+    } else {
+      dateOfBirth = new Date(body.dateOfBirth);
+      const now = new Date();
+      if (Number.isNaN(dateOfBirth.getTime())) {
+        errors.dateOfBirth = 'Date of birth is not a valid date';
+      } else if (dateOfBirth > now) {
+        errors.dateOfBirth = 'Date of birth cannot be in the future';
+      } else if (User.ageOn(dateOfBirth, now) > 100) {
+        errors.dateOfBirth = 'Date of birth is not plausible';
+      }
+    }
+
+    const mobileDigits = typeof body.mobileNumber === 'string' ? body.mobileNumber.replace(/[^0-9]/g, '') : '';
+    if (!body.mobileNumber || mobileDigits.length < 7 || mobileDigits.length > 15) {
+      errors.mobileNumber = 'A valid mobile number is required';
+    }
+
+    const city = typeof body.city === 'string' ? body.city.trim() : '';
+    if (!city) errors.city = 'City is required';
+
+    const state = typeof body.state === 'string' ? body.state.trim() : '';
+    if (!state) errors.state = 'State is required';
+
+    if (!User.CRICKET_ROLES.includes(body.primaryRole)) {
+      errors.primaryRole = `Player role must be one of: ${User.CRICKET_ROLES.join(', ')}`;
+    }
+    if (!User.BATTING_STYLES.includes(body.battingStyle)) {
+      errors.battingStyle = `Batting style must be one of: ${User.BATTING_STYLES.join(', ')}`;
+    }
+    if (!User.BOWLING_STYLES.includes(body.bowlingStyle)) {
+      errors.bowlingStyle = `Bowling style must be one of: ${User.BOWLING_STYLES.join(', ')}`;
+    }
+    if (!User.PLAYING_LEVELS.includes(body.playingLevel)) {
+      errors.playingLevel = `Playing level must be one of: ${User.PLAYING_LEVELS.join(', ')}`;
+    }
+
+    // Optional fields — validated only when actually provided.
+    if (body.gender !== undefined && body.gender !== null && body.gender !== '' && !User.GENDERS.includes(body.gender)) {
+      errors.gender = `Gender must be one of: ${User.GENDERS.join(', ')}`;
+    }
+    if (body.dominantHand !== undefined && body.dominantHand !== null && body.dominantHand !== '' && !User.DOMINANT_HANDS.includes(body.dominantHand)) {
+      errors.dominantHand = `Dominant hand must be one of: ${User.DOMINANT_HANDS.join(', ')}`;
+    }
+    let yearsOfExperience;
+    if (body.yearsOfExperience !== undefined && body.yearsOfExperience !== null && body.yearsOfExperience !== '') {
+      yearsOfExperience = Number(body.yearsOfExperience);
+      if (!Number.isFinite(yearsOfExperience) || yearsOfExperience < 0 || yearsOfExperience > 100) {
+        errors.yearsOfExperience = 'Years of experience must be a number between 0 and 100';
+      }
+    }
+
+    if (body.privacyAcknowledged !== true) {
+      errors.privacyAcknowledged = 'You must accept the privacy policy to continue';
+    }
+    // Minor/guardian-consent check only runs once dateOfBirth itself is
+    // valid — an invalid date already blocks saving via errors.dateOfBirth
+    // above, so this never masks that error with a confusing second one.
+    if (!errors.dateOfBirth && dateOfBirth && User.ageOn(dateOfBirth) < 18 && body.guardianConsentAcknowledged !== true) {
+      errors.guardianConsentAcknowledged = 'Guardian consent is required for players under 18';
+    }
+
+    if (Object.keys(errors).length > 0) {
+      return res.status(400).json({ error: 'Please correct the highlighted fields', fields: errors });
+    }
+
+    const user = await User.findById(req.user._id);
+    if (!user) return res.status(404).json({ error: 'User not found' });
+
+    user.cricketProfile = {
+      fullName, dateOfBirth, mobileNumber: body.mobileNumber.trim(), city, state,
+      gender: body.gender || undefined,
+      primaryRole: body.primaryRole,
+      battingStyle: body.battingStyle,
+      bowlingStyle: body.bowlingStyle,
+      dominantHand: body.dominantHand || undefined,
+      playingLevel: body.playingLevel,
+      yearsOfExperience,
+      clubAcademyName: typeof body.clubAcademyName === 'string' ? body.clubAcademyName.trim() || undefined : undefined,
+      privacyAcknowledged: true,
+      guardianConsentAcknowledged: body.guardianConsentAcknowledged === true,
+      updatedAt: new Date(),
+    };
+    await user.save();
+
+    res.json({ user: await userPayload(user) });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 // GET /api/auth/me  — return current user
-router.get('/me', authenticate, (req, res) => {
-  res.json(req.user);
+//
+// Step 22 fix: this used to be `res.json(req.user)` — the raw Mongoose
+// document, which serializes with Mongo's native `_id`, not `id`. Every
+// other auth response in this file already used userPayload() (`id`, not
+// `_id`), so ApiService.verifyToken()'s ApiUser.fromJson(json['id'] as
+// String) was throwing on every call to this endpoint — silently caught
+// by auth_screen.dart's _restoreSession(), which falls back to the
+// locally cached user instead. That fallback happened to look like a
+// working session restore, but it meant the "is this token still actually
+// valid against the backend" check never really ran, and — critical for
+// Step 22 — a fresh server-computed profileComplete could never reach the
+// app this way either. Same shape as every other endpoint now.
+router.get('/me', authenticate, async (req, res) => {
+  res.json(await userPayload(req.user));
 });
 
 // PATCH /api/auth/me  — update own profile (name, sport)
+//
+// Step 22 fix: used to return a flat, hand-picked shape that omitted
+// profileComplete/cricketProfile entirely. ApiService.updateProfile()
+// feeds this response straight into ApiUser.fromJson() and then
+// saveUser() — so editing just a name or sport was silently wiping the
+// cached profileComplete/cricketProfile back to their defaults (false /
+// null) on every save, which would have reopened the mandatory-onboarding
+// gate for an already-completed profile. userPayload() keeps the same
+// flat shape (not the {user:...} wrapper PUT /cricket-profile uses) since
+// that's what the existing Flutter call site already expects.
 router.patch('/me', authenticate, async (req, res) => {
   try {
     const { name, sport } = req.body;
@@ -278,7 +425,7 @@ router.patch('/me', authenticate, async (req, res) => {
     if (name !== undefined)  user.name  = String(name).trim();
     if (sport !== undefined) user.sport = String(sport).trim();
     await user.save();
-    res.json({ id: user._id, name: user.name, email: user.email, role: user.role, sport: user.sport, photoUrl: user.photoUrl });
+    res.json(await userPayload(user));
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
