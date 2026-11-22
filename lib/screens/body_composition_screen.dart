@@ -201,15 +201,16 @@ _BCA? _compute({
 
   double bfPct;
   if (isMale) {
-    // US Navy formula (cm): BF% = 86.010 × log10(abdomen-neck) − 70.041 × log10(height) + 36
+    // BF% = 86.010 × log10(abdomen-neck) − 70.041 × log10(height) + 30.30
     final diff = abdomenCm - neckCm;
     if (diff <= 0) return null;
-    bfPct = 86.010 * (log(diff) / ln10) - 70.041 * (log(heightCm) / ln10) + 36.0;
+    bfPct = 86.010 * (log(diff) / ln10) - 70.041 * (log(heightCm) / ln10) + 30.30;
   } else {
     if (hipCm == null || hipCm <= 0) return null;
     final sum = abdomenCm + hipCm - neckCm;
     if (sum <= 0) return null;
-    bfPct = 163.305 * (log(sum) / ln10) - 97.684 * (log(heightCm) / ln10) - 78.387;
+    // BF% = 163.305 × log10(abdomen+hip-neck) − 97.684 × log10(height) − 104.912
+    bfPct = 163.305 * (log(sum) / ln10) - 97.684 * (log(heightCm) / ln10) - 104.912;
   }
 
   bfPct = bfPct.clamp(2.0, 50.0);

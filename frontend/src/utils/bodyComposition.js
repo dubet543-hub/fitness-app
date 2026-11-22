@@ -9,14 +9,16 @@ export function computeBCA({ isMale, weightKg, heightCm, neckCm, abdomenCm, hipC
 
   let bfPct;
   if (isMale) {
+    // BF% = 86.010 × log10(abdomen-neck) − 70.041 × log10(height) + 30.30
     const diff = abdomenCm - neckCm;
     if (diff <= 0) return null;
-    bfPct = 86.010 * log10(diff) - 70.041 * log10(heightCm) + 36.0;
+    bfPct = 86.010 * log10(diff) - 70.041 * log10(heightCm) + 30.30;
   } else {
     if (!hipCm || hipCm <= 0) return null;
     const sum = abdomenCm + hipCm - neckCm;
     if (sum <= 0) return null;
-    bfPct = 163.305 * log10(sum) - 97.684 * log10(heightCm) - 78.387;
+    // BF% = 163.305 × log10(abdomen+hip-neck) − 97.684 × log10(height) − 104.912
+    bfPct = 163.305 * log10(sum) - 97.684 * log10(heightCm) - 104.912;
   }
   bfPct = Math.min(50, Math.max(2, bfPct));
 
