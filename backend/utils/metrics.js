@@ -57,15 +57,34 @@ function dayOrdinal(dt) {
 
 /**
  * ACWR / load summary from a session history (each with `date` and `totalLoad`,
- * any order). Bucketed onto a contiguous per-CALENDAR-DAY grid — one point per
- * day from the first session through `now`, zero-load rest days included and
- * multiple same-day sessions summed — then the acute/chronic/z rolling metrics
- * are stepped once per day. This mirrors the app's day-grid in
- * lib/services/dashboard_metrics.dart exactly, so a coach's dashboard and the
- * athlete's app report the identical ACWR even for athletes with rest days or
- * more than one session per day. (Grid days are keyed in UTC; the app keys in
- * device-local time, so results agree up to the athlete/server timezone offset
- * at a day boundary — full alignment would require storing each athlete's tz.)
+ * any order).
+ *
+ * Acute Load — rewritten to match the reference Google Sheets formula
+ * exactly (see the spec for this change): a 7-day-equivalent EWMA
+ * (lambda = 2/(7+1) = 0.25) stepped ONLY across calendar days that actually
+ * have a recorded session, grouped and summed per day, sorted
+ * chronologically — never zero-padded for a day with no session. The
+ * first recorded day seeds the EWMA with its own load, matching the
+ * sheet's REDUCE(... idx=1, curr_load ...) base case.
+ *
+ * Chronic Load's own formula/lambda (2/29) is UNCHANGED, but it now steps
+ * in lockstep with acute — also only on recorded days — since there is no
+ * longer an acute value defined for a non-recorded day to feed it; this is
+ * the one change "required for consistency" Phase 6 anticipates, not a
+ * redefinition of chronic's own math.
+ *
+ * Still bucketed onto a contiguous per-CALENDAR-DAY grid for the RETURNED
+ * per-day display series (so every existing chart keeps one point per day,
+ * zero regression there) — acute/chronic/ACWR simply CARRY FORWARD the
+ * last computed value on a non-recorded day, rather than running a new,
+ * spec-violating EWMA step with a phantom zero. `load` for a non-recorded
+ * day is still its real (zero) value — that's a different, legitimate
+ * concept ("what was logged that day") from "the current acute workload
+ * level", which conventionally persists between sessions.
+ *
+ * (Grid/grouping days are keyed in UTC; the app keys in device-local time,
+ * so results agree up to the athlete/server timezone offset at a day
+ * boundary — pre-existing, documented behaviour, unchanged by this.)
  *
  * @param {Array}  sessions  session docs (needs `date`, `totalLoad`)
  * @param {Date}   [now]     grid end (defaults to current server time)
@@ -76,36 +95,47 @@ function loadSummary(sessions, now = new Date()) {
              targetLow: 0, targetHigh: 0, totalSessions: 0 };
   }
 
-  // Contiguous day grid: first session day → today (inclusive).
+  // Contiguous day grid: first session day → today (inclusive) — for the
+  // display series only; the EWMA math below walks recorded days alone.
   const firstOrd = Math.min(...sessions.map(s => dayOrdinal(s.date)));
   const lastOrd  = Math.max(firstOrd, dayOrdinal(now));
   const dayCount = lastOrd - firstOrd + 1;
 
   const loads = new Array(dayCount).fill(0);
+  const recorded = new Array(dayCount).fill(false);
   for (const s of sessions) {
     const i = dayOrdinal(s.date) - firstOrd;
-    if (i >= 0 && i < dayCount) loads[i] += s.totalLoad || 0;
+    if (i >= 0 && i < dayCount) {
+      loads[i] += s.totalLoad || 0;
+      recorded[i] = true;
+    }
   }
 
-  const lambda = 2 / 29;
-  let chronic = 0;
+  const acuteLambda = 2 / (7 + 1); // 0.25 — matches the sheet's `lambda`
+  const chronicLambda = 2 / 29;    // unchanged
+  let acute = 0, chronic = 0;
+  let seeded = false;
   let acuteLoad = 0, chronicLoad = 0, acwr = 0, sigma = 0, zScore = 0;
-  let sum = 0, sumSq = 0; // running population variance of day loads
+  let sum = 0, sumSq = 0, n = 0; // running population variance over RECORDED days' loads only
 
   for (let i = 0; i < dayCount; i++) {
     const load = loads[i];
 
-    let acuteSum = 0;
-    for (let j = Math.max(0, i - 6); j <= i; j++) acuteSum += loads[j];
-    const acute = acuteSum / 7; // trailing 7-calendar-day average
+    if (recorded[i]) {
+      acute = seeded ? (load * acuteLambda + acute * (1 - acuteLambda)) : load;
+      seeded = true;
+      chronic = n === 0 ? acute : acute * chronicLambda + chronic * (1 - chronicLambda);
 
-    chronic = i === 0 ? acute : acute * lambda + chronic * (1 - lambda);
+      sum += load;
+      sumSq += load * load;
+      n++;
+    }
+    // else: a day with no recorded session — acute/chronic carry forward
+    // unchanged (no new EWMA step), exactly as a "missing day must not
+    // automatically contribute a zero" requires.
 
-    sum += load;
-    sumSq += load * load;
-    const n = i + 1;
-    const mean = sum / n;
-    const variance = Math.max(0, sumSq / n - mean * mean);
+    const mean = n === 0 ? 0 : sum / n;
+    const variance = n === 0 ? 0 : Math.max(0, sumSq / n - mean * mean);
     sigma = Math.sqrt(variance);
 
     acuteLoad   = acute;
@@ -115,8 +145,13 @@ function loadSummary(sessions, now = new Date()) {
   }
 
   return {
-    acuteLoad:    round(acuteLoad),
-    chronicLoad:  round(chronicLoad),
+    // Step [EWMA fix] — NOT rounded: the reference spec requires the exact
+    // value (e.g. 168.75), and "do not round intermediate calculations,
+    // only round for display" means the display layer's job, not this
+    // one's. round()'s own default (1dp) would have silently turned
+    // 168.75 into 168.8.
+    acuteLoad:    acuteLoad,
+    chronicLoad:  chronicLoad,
     acwr:         round(acwr, 2),
     stdDev:       round(sigma),
     zScore:       round(zScore, 2),

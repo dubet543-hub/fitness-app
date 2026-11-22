@@ -17,10 +17,13 @@ import 'sleep_metrics.dart';
 // (ApiService.fetchSessions). The rolling-metric formulas are a direct port
 // of backend/utils/metrics.js — the backend's canonical implementation used
 // by the admin dashboard — so athlete and coach views agree:
-//   • acute   = trailing 7-calendar-day load sum ÷ 7
-//   • chronic = EWMA of the acute series, λ = 2/29
+//   • acute   = 7-day-equivalent EWMA (λ = 0.25), stepped only on calendar
+//               days with a recorded session — never zero-padded for a
+//               day with none (matches the reference spreadsheet formula)
+//   • chronic = EWMA of the acute series, λ = 2/29, stepped in lockstep
+//               with acute (same recorded-days-only domain)
 //   • acwr    = acute ÷ chronic
-//   • z       = (day load − chronic) ÷ population σ of day loads so far
+//   • z       = (day load − chronic) ÷ population σ of RECORDED days' loads
 
 class WorkPoint {
   final String d; // 'dd/MM' axis label
@@ -259,6 +262,15 @@ class AthleteMetricsService {
     final trainByDay = List<double>.filled(dayCount, 0);
     final skillByDay = List<double>.filled(dayCount, 0);
     final totalByDay = List<double>.filled(dayCount, 0);
+    // Step [EWMA fix] — tracked per category, not just inferred from
+    // load != 0: a day only counts as "recorded" for Training's own acute
+    // EWMA if a session actually had a primary/secondary component that
+    // day (independently of whether Skill was also logged that day, and
+    // vice versa) — the three series are allowed to have different
+    // "recorded" days from each other.
+    final trainRecorded = List<bool>.filled(dayCount, false);
+    final skillRecorded = List<bool>.filled(dayCount, false);
+    final totalRecorded = List<bool>.filled(dayCount, false);
     // Last wellness check-in seen per day wins. Sleep logs instead keep
     // whichever entry has the most sleep detail (see sleepDetailScore) so a
     // same-day duplicate never overwrites a fuller night's data with a
@@ -269,9 +281,22 @@ class AthleteMetricsService {
     for (final p in parsed) {
       final idx = _daysBetween(firstDay, p.date);
       if (idx < 0 || idx >= dayCount) continue;
-      trainByDay[idx] += p.primaryLoad + p.secondaryLoad;
+      final trainContribution = p.primaryLoad + p.secondaryLoad;
+      trainByDay[idx] += trainContribution;
       skillByDay[idx] += p.skillLoad;
       totalByDay[idx] += p.totalLoad;
+      // "Recorded" for Train/Skill specifically means a session with an
+      // actual component of that type (the existing forms already enforce
+      // duration > 0, so a real session of a given type is never truly
+      // zero-load) — a day with ONLY a skill session logged must not look
+      // like "a zero-load training day" to Training's own EWMA. "Total"
+      // instead matches any logged session that day at all (including a
+      // wellness-only check-in with no load), exactly mirroring the
+      // backend's undifferentiated loadSummary(), which this total series
+      // must stay in parity with for the admin dashboard to agree.
+      if (trainContribution > 0) trainRecorded[idx] = true;
+      if (p.skillLoad > 0) skillRecorded[idx] = true;
+      totalRecorded[idx] = true;
       if (p.hasWellness) wellnessByDay[idx] = p;
       if (p.hasSleepTimes) {
         final existing = sleepByDay[idx];
@@ -281,30 +306,52 @@ class AthleteMetricsService {
       }
     }
 
-    List<WorkPoint> series(List<double> loads) {
-      const lambda = 2 / 29;
+    // Step [EWMA fix] — Acute Load rewritten to match the reference Google
+    // Sheets formula exactly: a 7-day-equivalent EWMA (lambda = 0.25)
+    // stepped ONLY on calendar days with a recorded session for that
+    // series, never zero-padded for a day with none. Chronic's own
+    // formula/lambda (2/29) is unchanged, but it steps in lockstep with
+    // acute (also only on recorded days) since there is no longer an
+    // acute value defined on a non-recorded day to feed it — the one
+    // change "required for consistency", not a redefinition of chronic's
+    // own math. See backend/utils/metrics.js's loadSummary() for the
+    // mirrored, identically-tested implementation (admin dashboard parity
+    // is for the "total" series specifically, via totalRecorded above).
+    //
+    // The returned series still has one WorkPoint per calendar day (zero
+    // chart/UI regression) — acute/chronic/ACWR simply CARRY FORWARD the
+    // last computed value on a non-recorded day, rather than running a
+    // new EWMA step with a phantom zero. `load` for that day is still its
+    // real (zero) value — a different, legitimate concept from "the
+    // current acute workload level", which persists between sessions.
+    List<WorkPoint> series(List<double> loads, List<bool> recorded) {
+      const acuteLambda = 2 / (7 + 1); // 0.25
+      const chronicLambda = 2 / 29; // unchanged
       final points = <WorkPoint>[];
-      double chronic = 0;
-      double sum = 0, sumSq = 0; // running population σ of day loads
+      double acute = 0, chronic = 0;
+      var seeded = false;
+      double sum = 0, sumSq = 0; // running population σ over RECORDED days' loads only
+      var n = 0;
       for (var i = 0; i < dayCount; i++) {
         final date = _addDays(firstDay, i);
         final load = loads[i];
 
-        double acuteSum = 0;
-        for (var j = max(0, i - 6); j <= i; j++) {
-          acuteSum += loads[j];
+        if (recorded[i]) {
+          acute = seeded ? (load * acuteLambda + acute * (1 - acuteLambda)) : load;
+          seeded = true;
+          chronic = n == 0 ? acute : acute * chronicLambda + chronic * (1 - chronicLambda);
+          sum += load;
+          sumSq += load * load;
+          n++;
         }
-        final acute = acuteSum / 7;
+        // else: no session this day — acute/chronic carry forward
+        // unchanged (no new EWMA step), exactly as "a missing day must not
+        // automatically contribute a zero" requires.
 
-        chronic = i == 0 ? acute : acute * lambda + chronic * (1 - lambda);
-        final acwr = chronic > 0 ? acute / chronic : 0.0;
-
-        sum += load;
-        sumSq += load * load;
-        final n = i + 1;
-        final mean = sum / n;
-        final variance = max(0.0, sumSq / n - mean * mean);
+        final mean = n == 0 ? 0.0 : sum / n;
+        final variance = n == 0 ? 0.0 : max(0.0, sumSq / n - mean * mean);
         final sigma = sqrt(variance);
+        final acwr = chronic > 0 ? acute / chronic : 0.0;
         final z = sigma == 0 ? 0.0 : (load - chronic) / sigma;
 
         points.add(WorkPoint(
@@ -360,9 +407,9 @@ class AthleteMetricsService {
     }
 
     return AthleteMetrics(
-      train: series(trainByDay),
-      skill: series(skillByDay),
-      total: series(totalByDay),
+      train: series(trainByDay, trainRecorded),
+      skill: series(skillByDay, skillRecorded),
+      total: series(totalByDay, totalRecorded),
       recovery: recovery,
       sleep: sleep,
     );

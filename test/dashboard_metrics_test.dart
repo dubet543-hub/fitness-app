@@ -76,72 +76,63 @@ void main() {
       }
     });
 
-    test('acute = trailing-7-day sum / 7', () {
-      // day 1 (i=0): window {100}                       → 100/7 = 14.285714…
-      expect(m.total[0].acute, closeTo(100 / 7, 1e-9));
-      // day 7 (i=6): window days 0..6
-      //   100+200+0+300+100+0+0 = 700                   → 700/7 = 100
-      expect(m.total[6].acute, closeTo(100.0, 1e-9));
-      // day 8 (i=7): window days 1..7 (day 0 drops out)
-      //   200+0+300+100+0+0+400 = 1000                  → 1000/7 = 142.857142…
-      expect(m.total[7].acute, closeTo(1000 / 7, 1e-9));
+    test('acute = 7-day-equivalent EWMA (λ=0.25), stepped only on recorded days — '
+        'the two no-session days (12th, 15th/16th) carry the value forward, never a new step', () {
+      // Recorded days only: i=0(100),1(200),3(300),4(100),7(400); i=2,5,6 have
+      // no session at all. Trace (seed = first recorded day's own load):
+      //   a0 = 100                                     (seed)
+      //   a1 = 200·0.25 + 100·0.75         = 125
+      //   a2 = carried forward             = 125        (no session that day)
+      //   a3 = 300·0.25 + 125·0.75         = 168.75
+      //   a4 = 100·0.25 + 168.75·0.75      = 151.5625
+      //   a5,a6 = carried forward          = 151.5625    (no sessions)
+      //   a7 = 400·0.25 + 151.5625·0.75    = 213.671875
+      expect(m.total[0].acute, closeTo(100.0, 1e-9));
+      expect(m.total[1].acute, closeTo(125.0, 1e-9));
+      expect(m.total[2].acute, closeTo(125.0, 1e-9), reason: 'carried forward, not a zero-padded new step');
+      expect(m.total[3].acute, closeTo(168.75, 1e-9));
+      expect(m.total[6].acute, closeTo(151.5625, 1e-9));
+      expect(m.total[7].acute, closeTo(213.671875, 1e-9));
     });
 
-    test('chronic = EWMA of acute, λ = 2/29, seeded from day-0 acute', () {
-      // λ = 2/29, 1−λ = 27/29. Acute series (from above):
-      //   a = [100/7, 300/7, 300/7, 600/7, 100, 100, 100, 1000/7]
-      // c0 = a0 = 100/7 = 14.285714286
-      expect(m.total[0].chronic, closeTo(100 / 7, 1e-9));
-      // c1 = a1·λ + c0·(1−λ) = (300/7)(2/29) + (100/7)(27/29)
-      //    = (600 + 2700)/203 = 3300/203 = 16.256157635
-      expect(m.total[1].chronic, closeTo(3300 / 203, 1e-9));
-      // c2 = a2·λ + c1·(1−λ) = 600/203 + (3300/203)(27/29)
-      //    = (600·29 + 3300·27)/5887 = (17400 + 89100)/5887
-      //    = 106500/5887 = 18.090708340
-      expect(m.total[2].chronic, closeTo(106500 / 5887, 1e-9));
-      // Continuing the recurrence numerically:
-      // c3 = (600/7)(2/29) + c2(27/29) = 5.911330049 + 16.843073283 = 22.754403332
-      // c4 = 100(2/29) + c3(27/29)    = 6.896551724 + 21.184961584 = 28.081685861
-      // c5 = 6.896551724 + c4(27/29)  = 6.896551724 + 26.145017870 = 33.041569594
-      // c6 = 6.896551724 + c5(27/29)  = 6.896551724 + 30.762840656 = 37.659392381
-      // c7 = (1000/7)(2/29) + c6(27/29)
-      //    = 9.852216749 + 35.062192906 = 44.914409655
-      expect(m.total[7].chronic, closeTo(44.91440965513634, 1e-9));
+    test('chronic = EWMA of acute, λ = 2/29, stepped in lockstep with acute (recorded days only)', () {
+      // c0 = a0 = 100 (seed)
+      expect(m.total[0].chronic, closeTo(100.0, 1e-9));
+      // c1 = a1·λ + c0·(1−λ) = 125·(2/29) + 100·(27/29) = 2950/29 = 101.724137931…
+      expect(m.total[1].chronic, closeTo(2950 / 29, 1e-9));
+      // c2 = carried forward (i=2 has no session)
+      expect(m.total[2].chronic, closeTo(2950 / 29, 1e-9));
+      // c3 = a3·λ + c1·(1−λ) = 168.75·(2/29) + (2950/29)·(27/29) = 106.34661117717…
+      expect(m.total[3].chronic, closeTo(106.34661117717003, 1e-9));
+      // c7, continuing the recorded-days-only recurrence through a4 and a7:
+      expect(m.total[7].chronic, closeTo(116.6516329347883, 1e-9));
     });
 
     test('acwr = acute / chronic', () {
       // Day 0: acute == chronic (seed) → exactly 1.
       expect(m.total[0].acwr, closeTo(1.0, 1e-12));
-      // Day 7: (1000/7) / 44.914409655 = 142.857142857 / 44.914409655
-      //      = 3.180652801
-      expect(m.total[7].acwr, closeTo(3.1806528006052943, 1e-9));
+      // Day 7: 213.671875 / 116.6516329347883 = 1.8317092493634348
+      expect(m.total[7].acwr, closeTo(1.8317092493634348, 1e-9));
     });
 
-    test('z_last = (load_last − chronic_last) / population σ of all day loads',
+    test('z_last = (load_last − chronic_last) / population σ of RECORDED days\' loads only',
         () {
-      // Day 0: only one load seen → σ = 0 → z defined as 0.
+      // Day 0: only one recorded load seen → σ = 0 → z defined as 0.
       expect(m.total[0].z, 0.0);
-      // All 8 day loads (zeros included): mean = 1100/8 = 137.5
-      // Squared deviations:
-      //   (100−137.5)² = 1406.25    (200−137.5)² =  3906.25
-      //   (0−137.5)²   = 18906.25   (300−137.5)² = 26406.25
-      //   (100−137.5)² = 1406.25    (0−137.5)²   = 18906.25
-      //   (0−137.5)²   = 18906.25   (400−137.5)² = 68906.25
-      // Σ = 158750 → population variance = 158750/8 = 19843.75
-      // σ = √19843.75 = 140.867845870
-      // z = (400 − 44.914409655) / 140.867845870
-      //   = 355.085590345 / 140.867845870 = 2.520700080
-      expect(m.total[7].z, closeTo(2.5207000799390267, 1e-9));
+      // Recorded-day loads only (zeros/no-session days excluded from σ,
+      // unlike before): [100, 200, 300, 100, 400], mean = 1100/5 = 220.
+      // Squared deviations: 14400, 400, 6400, 14400, 32400 → Σ = 68000
+      // population variance = 68000/5 = 13600 → σ = 116.61903789690601
+      // z = (400 − 116.6516329347883) / 116.61903789690601 = 2.429692202706203
+      expect(m.total[7].z, closeTo(2.429692202706203, 1e-9));
     });
 
     test('loadTargets band = chronic × 0.8 .. chronic × 1.3', () {
       final t = m.loadTargets().total;
-      // chronic_7 = 44.914409655 (above)
-      // low  = 0.8 × 44.914409655 = 35.931527724
-      // high = 1.3 × 44.914409655 = 58.388732552
-      expect(t.chronic, closeTo(44.91440965513634, 1e-9));
-      expect(t.low, closeTo(35.93152772410907, 1e-9));
-      expect(t.high, closeTo(58.38873255167724, 1e-9));
+      // chronic_7 = 116.6516329347883 (above)
+      expect(t.chronic, closeTo(116.6516329347883, 1e-9));
+      expect(t.low, closeTo(93.32130634783064, 1e-9));
+      expect(t.high, closeTo(151.64712281522478, 1e-9));
     });
   });
 
@@ -161,9 +152,10 @@ void main() {
       for (var i = 0; i < 6; i++) {
         expect(m.total[i].date, DateTime(2026, 7, 17 + i));
       }
-      // Last acute: window covers all 6 days (i−6 clamps to 0):
-      //   (50+0+0+0+0+70)/7 = 120/7 = 17.142857143
-      expect(m.total.last.acute, closeTo(120 / 7, 1e-9));
+      // Last acute: only 17th (load 50, seed) and 22nd (load 70) are
+      // recorded days — the 4 zero-load middles carry the value forward,
+      // never contributing a step: a = 70·0.25 + 50·0.75 = 55.
+      expect(m.total.last.acute, closeTo(55.0, 1e-9));
     });
   });
 
