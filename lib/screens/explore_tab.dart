@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import '../api_service.dart';
 import '../core/theme.dart';
 import '../posture_screen.dart';
 import '../running_analysis_screen.dart';
@@ -10,13 +9,6 @@ import '../services/local_log_store.dart';
 import '../services/motion_lab_eligibility_controller.dart';
 import '../widgets/common_widgets.dart';
 import '../widgets/feature_gate.dart';
-
-/// Client-side kill switch: Bio Lab is held back from the general release
-/// while it's finished, but must keep working for the Play Store review
-/// account so store review isn't blocked on it. Remove once Bio Lab ships.
-const _bioLabPreviewEmails = {
-  'playreview@solidcoreats.com',
-};
 
 class ExploreTab extends StatefulWidget {
   const ExploreTab({super.key});
@@ -30,7 +22,6 @@ class _ExploreTabState extends State<ExploreTab> {
   DateTime? _runningNext;
   DateTime? _bowlingNext;
   bool _loading = true;
-  bool _bioLabOpen = false;
   // Which tool (if any) currently has an eligibility check in flight —
   // guards against a second tap firing a duplicate check, and drives the
   // tile's own loading spinner (see _MotionToolRow).
@@ -46,14 +37,11 @@ class _ExploreTabState extends State<ExploreTab> {
     final posture = await LocalLogStore.postureNextAvailable();
     final running = await LocalLogStore.runningNextAvailable();
     final bowling = await LocalLogStore.bowlingNextAvailable();
-    final user = await ApiService.getCachedUser();
-    final open = _bioLabPreviewEmails.contains(user?.email.toLowerCase());
     if (!mounted) return;
     setState(() {
       _postureNext = posture;
       _runningNext = running;
       _bowlingNext = bowling;
-      _bioLabOpen = open;
       _loading = false;
     });
   }
@@ -133,8 +121,6 @@ class _ExploreTabState extends State<ExploreTab> {
             const SizedBox(height: 8),
             if (_loading)
               const SizedBox.shrink()
-            else if (!_bioLabOpen)
-              const _ComingSoonPanel()
             else
               _Group(
                 children: [
@@ -174,52 +160,7 @@ class _ExploreTabState extends State<ExploreTab> {
   }
 }
 
-/// Shown instead of the tool rows while Bio Lab is held back from general
-/// release — a calm teaser panel rather than an error state.
-class _ComingSoonPanel extends StatelessWidget {
-  const _ComingSoonPanel();
-
-  @override
-  Widget build(BuildContext context) => const _Panel(
-    padding: EdgeInsets.fromLTRB(18, 18, 18, 20),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Icon(Icons.auto_awesome_outlined, color: kTextSecondary, size: 22),
-        SizedBox(height: 12),
-        Text(
-          'Something big is coming',
-          style: TextStyle(color: kTextPrimary, fontSize: 17, fontWeight: FontWeight.w600, letterSpacing: -0.2),
-        ),
-        SizedBox(height: 6),
-        Text(
-          'Posture, running and bowling analysis are getting a full rebuild — '
-          'sharper pose tracking, clearer breakdowns, faster results. '
-          'These tools reopen soon.',
-          style: TextStyle(color: kTextSecondary, fontSize: 14, height: 1.45),
-        ),
-      ],
-    ),
-  );
-}
-
 // ── Panel / group ─────────────────────────────────────────────────────────────
-
-class _Panel extends StatelessWidget {
-  final Widget child;
-  final EdgeInsets padding;
-  const _Panel({required this.child, this.padding = const EdgeInsets.all(18)});
-
-  @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(
-      color: kCard,
-      borderRadius: BorderRadius.circular(kRadius),
-      border: Border.all(color: kBorder, width: 0.6),
-    ),
-    child: Padding(padding: padding, child: SizedBox(width: double.infinity, child: child)),
-  );
-}
 
 /// One card holding a list of rows separated by hairlines inset to the text.
 class _Group extends StatelessWidget {

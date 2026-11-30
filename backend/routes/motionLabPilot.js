@@ -61,6 +61,34 @@ router.post('/pilot-accounts', async (req, res) => {
   }
 });
 
+// PUT /api/admin/motion-lab/general-release — body: { enabled }
+// Flips the release holdback itself. Once true, every account's access to
+// Posture/Running/Bowling is governed purely by the existing subscription
+// entitlement check in utils/motionLabEligibility.js (does this athlete's
+// plan include this tool's feature?) — the preview-email allowlist above
+// stops mattering at that point, since the holdback it exists to bypass is
+// off. Separate endpoint (not folded into pilot-accounts) because this is a
+// one-way-feeling, whole-product release switch, not a per-account edit.
+router.put('/general-release', async (req, res) => {
+  try {
+    const { enabled } = req.body;
+    if (typeof enabled !== 'boolean') {
+      return res.status(400).json({ error: '"enabled" must be a boolean' });
+    }
+    const settings = await AppSettings.motionLab();
+    const before = settings.motionLabGeneralRelease;
+    settings.motionLabGeneralRelease = enabled;
+    settings.updatedAt = new Date();
+    await settings.save();
+    await audit(req.user._id, req.user._id, 'motion_lab_general_release_changed',
+      { motionLabGeneralRelease: before }, { motionLabGeneralRelease: enabled },
+      enabled ? 'Motion Lab opened to all subscribers' : 'Motion Lab held back again');
+    res.json({ motionLabGeneralRelease: settings.motionLabGeneralRelease });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // DELETE /api/admin/motion-lab/pilot-accounts/:email
 router.delete('/pilot-accounts/:email', async (req, res) => {
   try {

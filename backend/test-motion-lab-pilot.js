@@ -119,6 +119,34 @@ async function call(method, path, body) {
     assert.equal(auditLog[auditLog.length - 1][2], 'motion_lab_pilot_account_added');
   });
 
+  console.log('General release toggle:');
+
+  await check('PUT /general-release rejects a non-boolean enabled value', async () => {
+    const r = await call('PUT', '/general-release', { enabled: 'yes' });
+    assert.equal(r.status, 400);
+  });
+
+  await check('PUT /general-release turns the holdback off, reflected on the next GET', async () => {
+    const r = await call('PUT', '/general-release', { enabled: true });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.motionLabGeneralRelease, true);
+    const g = await call('GET', '/pilot-accounts');
+    assert.equal(g.body.motionLabGeneralRelease, true);
+  });
+
+  await check('PUT /general-release is audited', async () => {
+    const before = auditLog.length;
+    await call('PUT', '/general-release', { enabled: false });
+    assert.equal(auditLog.length, before + 1);
+    assert.equal(auditLog[auditLog.length - 1][2], 'motion_lab_general_release_changed');
+  });
+
+  await check('PUT /general-release can turn the holdback back on', async () => {
+    const r = await call('PUT', '/general-release', { enabled: false });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.motionLabGeneralRelease, false);
+  });
+
   server.close();
   console.log(`\n${passed} check(s) passed.`);
   if (process.exitCode) console.error('\nSOME CHECKS FAILED.');
