@@ -8,6 +8,8 @@ import '../services/motion_lab_history.dart';
 import '../services/motion_lab_eligibility_controller.dart';
 import '../models/motion_lab_models.dart';
 import 'body_composition_screen.dart';
+import 'motion_lab_history_screen.dart';
+import 'calorie_prep_history_screen.dart';
 import '../services/entitlements.dart';
 import '../widgets/feature_gate.dart';
 
@@ -20,7 +22,8 @@ import '../widgets/feature_gate.dart';
 // ─────────────────────────────────────────────────────────────────────────────
 
 class PlayerDashboardScreen extends StatefulWidget {
-  /// Which tab to open first: 0 = Posture, 1 = Running, 2 = Bowling, 3 = Body.
+  /// Which tab to open first: 0 = Posture, 1 = Running, 2 = Bowling, 3 = Body,
+  /// 4 = History (Calorie Calculator + Preparation Calendar).
   final int initialTab;
   const PlayerDashboardScreen({super.key, this.initialTab = 0});
 
@@ -44,9 +47,9 @@ class _PDS extends State<PlayerDashboardScreen> with SingleTickerProviderStateMi
   void initState() {
     super.initState();
     _tabs = TabController(
-      length: 4,
+      length: 5,
       vsync: this,
-      initialIndex: widget.initialTab.clamp(0, 3),
+      initialIndex: widget.initialTab.clamp(0, 4),
     );
     _loadHistory();
   }
@@ -184,6 +187,7 @@ class _PDS extends State<PlayerDashboardScreen> with SingleTickerProviderStateMi
                 Tab(text: 'Running'),
                 Tab(text: 'Bowling'),
                 Tab(text: 'Body comp'),
+                Tab(text: 'History'),
               ],
             ),
             const Divider(height: 0.6, thickness: 0.6, color: kBorder),
@@ -216,6 +220,9 @@ class _PDS extends State<PlayerDashboardScreen> with SingleTickerProviderStateMi
                             : _PostureResultSummary(
                                 entry: _postureHistory.last,
                                 onRun: () => _runThen(FeatureKeys.posture, () => PostureGuideScreen()),
+                                onViewHistory: () => Navigator.push(context, MaterialPageRoute(
+                                  builder: (_) => MotionLabHistoryScreen(tool: MotionLabTool.posture, entries: _postureHistory),
+                                )),
                               ),
                         _runningHistory.isEmpty
                             ? _MotionLabEmpty(
@@ -228,6 +235,9 @@ class _PDS extends State<PlayerDashboardScreen> with SingleTickerProviderStateMi
                             : _RunningResultSummary(
                                 entry: _runningHistory.last,
                                 onRun: () => _runThen(FeatureKeys.running, () => const RunningAnalysisScreen()),
+                                onViewHistory: () => Navigator.push(context, MaterialPageRoute(
+                                  builder: (_) => MotionLabHistoryScreen(tool: MotionLabTool.running, entries: _runningHistory),
+                                )),
                               ),
                         _bowlingHistory.isEmpty
                             ? _MotionLabEmpty(
@@ -240,8 +250,12 @@ class _PDS extends State<PlayerDashboardScreen> with SingleTickerProviderStateMi
                             : _BowlingResultSummary(
                                 entry: _bowlingHistory.last,
                                 onRun: () => _runThen(FeatureKeys.bowling, () => const BowlingAnalysisScreen()),
+                                onViewHistory: () => Navigator.push(context, MaterialPageRoute(
+                                  builder: (_) => MotionLabHistoryScreen(tool: MotionLabTool.bowling, entries: _bowlingHistory),
+                                )),
                               ),
                         const BodyCompositionScreen(embedded: true),
+                        const CaloriePrepHistoryScreen(embedded: true),
                       ],
                     ),
             ),
@@ -350,6 +364,9 @@ class _MotionLabResult extends StatelessWidget {
   /// as a plain saved result, same as before this existed).
   final String? syncStatus;
   final String? rejectReason;
+  /// Opens the full saved-assessment history for this tool (Phase 6) —
+  /// null when there's nothing beyond the one result already shown here.
+  final VoidCallback? onViewHistory;
 
   const _MotionLabResult({
     required this.title,
@@ -359,6 +376,7 @@ class _MotionLabResult extends StatelessWidget {
     required this.onRun,
     this.syncStatus,
     this.rejectReason,
+    this.onViewHistory,
   });
 
   @override
@@ -424,6 +442,13 @@ class _MotionLabResult extends StatelessWidget {
           onPressed: () { hapticSelect(); onRun(); },
           child: Text(runLabel),
         ),
+        if (onViewHistory != null) ...[
+          const SizedBox(height: 10),
+          TextButton(
+            onPressed: () { hapticSelect(); onViewHistory!(); },
+            child: const Text('View history'),
+          ),
+        ],
       ],
     );
   }
@@ -434,23 +459,37 @@ class _MotionLabResult extends StatelessWidget {
 class _PostureResultSummary extends StatelessWidget {
   final Map<String, dynamic> entry;
   final VoidCallback onRun;
-  const _PostureResultSummary({required this.entry, required this.onRun});
+  final VoidCallback? onViewHistory;
+  const _PostureResultSummary({required this.entry, required this.onRun, this.onViewHistory});
 
   @override
   Widget build(BuildContext context) {
-    final mode = entry['mode'] == 'sagittal' ? 'Sagittal' : 'Frontal';
-    final results = (entry['results'] as List? ?? const [])
-        .cast<Map<String, dynamic>>();
+    // PostureResults.fromJson already understands both the current
+    // {frontal, sagittal} shape and the legacy {mode, results} shape a
+    // not-yet-migrated local entry can still carry — one parser, used
+    // everywhere this shape is read, rather than a second hand-rolled one
+    // here that could silently drift from it.
+    PostureResults? parsed;
+    try {
+      parsed = PostureResults.fromJson(entry);
+    } catch (_) {
+      parsed = null;
+    }
+    final frontal = parsed?.frontal?.results ?? const <PostureResultItem>[];
+    final sagittal = parsed?.sagittal?.results ?? const <PostureResultItem>[];
+    final isComplete = parsed?.isComplete ?? false;
     return _MotionLabResult(
-      title: '$mode posture screen',
+      title: isComplete ? 'Posture Assessment' : 'Posture Assessment (incomplete)',
       date: _fmtDate(entry['date'] as String? ?? ''),
-      metrics: results
-          .map((r) => ((r['label'] ?? '').toString(), (r['value'] ?? '').toString()))
-          .toList(),
+      metrics: [
+        for (final r in frontal) ('Frontal: ${r.label}', r.value),
+        for (final r in sagittal) ('Sagittal: ${r.label}', r.value),
+      ],
       runLabel: 'Run postural analysis',
       onRun: onRun,
       syncStatus: entry['syncStatus'] as String?,
       rejectReason: entry['rejectReason'] as String?,
+      onViewHistory: onViewHistory,
     );
   }
 }
@@ -460,7 +499,8 @@ class _PostureResultSummary extends StatelessWidget {
 class _RunningResultSummary extends StatelessWidget {
   final Map<String, dynamic> entry;
   final VoidCallback onRun;
-  const _RunningResultSummary({required this.entry, required this.onRun});
+  final VoidCallback? onViewHistory;
+  const _RunningResultSummary({required this.entry, required this.onRun, this.onViewHistory});
 
   @override
   Widget build(BuildContext context) {
@@ -481,6 +521,7 @@ class _RunningResultSummary extends StatelessWidget {
       onRun: onRun,
       syncStatus: entry['syncStatus'] as String?,
       rejectReason: entry['rejectReason'] as String?,
+      onViewHistory: onViewHistory,
     );
   }
 }
@@ -490,7 +531,8 @@ class _RunningResultSummary extends StatelessWidget {
 class _BowlingResultSummary extends StatelessWidget {
   final Map<String, dynamic> entry;
   final VoidCallback onRun;
-  const _BowlingResultSummary({required this.entry, required this.onRun});
+  final VoidCallback? onViewHistory;
+  const _BowlingResultSummary({required this.entry, required this.onRun, this.onViewHistory});
 
   @override
   Widget build(BuildContext context) {
@@ -509,6 +551,7 @@ class _BowlingResultSummary extends StatelessWidget {
       onRun: onRun,
       syncStatus: entry['syncStatus'] as String?,
       rejectReason: entry['rejectReason'] as String?,
+      onViewHistory: onViewHistory,
     );
   }
 }

@@ -50,7 +50,7 @@ class FitnessApp extends StatelessWidget {
     );
     return MaterialApp(
       debugShowCheckedModeBanner: false,
-      title: 'SolidCore AMS',
+      title: 'SOLIDCORE AMS',
       theme: buildAppTheme(),
       darkTheme: buildAppTheme(),
       themeMode: ThemeMode.dark,

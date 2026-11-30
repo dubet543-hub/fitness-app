@@ -130,8 +130,13 @@ void main() {
       expect(merged.single['serverId'], 'srv-other');
       expect(merged.single['syncStatus'], 'synced');
       // The merged entry has the flat shape display widgets expect, even
-      // though it only ever existed on the server.
-      expect(merged.single['mode'], 'frontal');
+      // though it only ever existed on the server. PostureResults.toJson()
+      // always re-serializes in the CURRENT {frontal, sagittal} shape —
+      // even when (as here) the server fixture itself is still the legacy
+      // {mode, results} shape — so every merged entry is consistently
+      // shaped regardless of which shape the source record predates.
+      expect(merged.single['frontal']['results'].single['label'], 'Shoulder tilt');
+      expect(merged.single['sagittal'], isNull);
     });
   });
 

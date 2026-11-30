@@ -96,7 +96,7 @@ class _ProfileTabState extends State<ProfileTab> {
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('Sign out?'),
-        content: const Text("You'll need to sign in again to use SolidCore AMS."),
+        content: const Text("You'll need to sign in again to use SOLIDCORE AMS."),
         actionsPadding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
         actions: [
           TextButton(
@@ -264,12 +264,12 @@ class _ProfileTabState extends State<ProfileTab> {
             // ── About ───────────────────────────────────────────────────────
             const _GroupLabel('About'),
             _MenuGroup(items: [
-              _MenuItem(icon: Icons.info_outline_rounded, label: 'About SolidCore', onTap: () => _go((_) => const AboutPage())),
+              _MenuItem(icon: Icons.info_outline_rounded, label: 'About SOLIDCORE', onTap: () => _go((_) => const AboutPage())),
             ]),
             const SizedBox(height: 10),
             const Center(
               child: Text(
-                'v1.0.0 · SolidCore AMS',
+                'v1.0.0 · SOLIDCORE AMS',
                 style: TextStyle(fontSize: 12, color: kTextMuted),
               ),
             ),

@@ -5,7 +5,10 @@ import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:http/http.dart' as http;
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'models/calorie_calculation.dart';
 import 'models/motion_lab_models.dart';
+import 'models/preparation_calendar_entry.dart';
+import 'services/preparation_calendar.dart' show PrepFormat;
 import 'services/secure_token_store.dart';
 
 // Change this to your backend host when deploying.
@@ -68,7 +71,7 @@ class ApiUser {
     required this.role,
     this.sport,
     this.photoUrl,
-    this.profileComplete = false,
+    this.profileComplete = true,
     this.cricketProfile,
   });
 
@@ -79,10 +82,18 @@ class ApiUser {
         role:     j['role']     as String,
         sport:    j['sport']    as String?,
         photoUrl: j['photoUrl'] as String?,
-        // Absent on older cached copies (pre-Step 22) — treated as
-        // "not yet known to be complete", which correctly routes an
-        // upgrading device through the gate once, not as a bypass.
-        profileComplete: j['profileComplete'] as bool? ?? false,
+        // Absent whenever the responding server doesn't know this field at
+        // all — either a backend that predates Step 22, or (same effect)
+        // a stale local cache written before it. Defaults to TRUE (not
+        // gated): the gate itself defaults off server-side too, so a
+        // server not sending this field is never evidence someone should
+        // be gated — only an explicit `false` from a Step-22-aware server
+        // with the gate on ever should be. Defaulting false here instead
+        // would force EVERY user into a dead-end onboarding screen the
+        // moment the app talks to any backend that hasn't shipped this
+        // feature yet, which is exactly backwards from "ship with zero
+        // behavior change until explicitly enabled."
+        profileComplete: j['profileComplete'] as bool? ?? true,
         cricketProfile:  j['cricketProfile'] as Map<String, dynamic>?,
       );
 }
@@ -556,6 +567,112 @@ class ApiService {
     return list.cast<Map<String, dynamic>>();
   }
 
+  // ── Calorie Calculator ───────────────────────────────────────────────────
+  // Each save is ONE immutable history record (POST /api/calorie-calculator),
+  // never an in-place update — see backend/routes/calorieCalculator.js.
+  // [idempotencyKey] must be stable across retries of the SAME save attempt
+  // and a NEW value for each distinct Save tap.
+
+  static Future<CalorieCalculation> createCalorieCalculation({
+    required String name,
+    required num age,
+    required String gender,
+    required num heightCm,
+    required num weightKg,
+    required String activity,
+    required DateTime savedAt,
+    required String idempotencyKey,
+  }) async {
+    final res = await _send(http.post(
+      Uri.parse('$_baseUrl/calorie-calculator'),
+      headers: await _authHeaders(),
+      body: jsonEncode({
+        'name': name, 'age': age, 'gender': gender, 'heightCm': heightCm,
+        'weightKg': weightKg, 'activity': activity,
+        'savedAt': savedAt.toIso8601String(), 'idempotencyKey': idempotencyKey,
+      }),
+    ));
+    if (res.statusCode != 200 && res.statusCode != 201) {
+      throw Exception(_body(res)['error'] ?? 'Could not save your calorie calculation');
+    }
+    return CalorieCalculation.fromJson(_body(res));
+  }
+
+  /// GET /api/calorie-calculator — this athlete's saved history, newest
+  /// first.
+  static Future<List<CalorieCalculation>> fetchCalorieCalculationHistory({
+    int limit = 50,
+    int skip = 0,
+  }) async {
+    final res = await _send(http.get(
+      Uri.parse('$_baseUrl/calorie-calculator')
+          .replace(queryParameters: {'limit': '$limit', 'skip': '$skip'}),
+      headers: await _authHeaders(),
+    ), timeout: _bulkRequestTimeout);
+    if (res.statusCode != 200) {
+      throw Exception(_body(res)['error'] ?? 'Could not load your calorie calculator history');
+    }
+    final list = jsonDecode(res.body) as List<dynamic>;
+    return list.map((e) => CalorieCalculation.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
+  // ── Preparation Calendar ─────────────────────────────────────────────────
+  // Each save is ONE immutable history record for ONE format (Days or T20)
+  // (POST /api/preparation-calendar) — see
+  // backend/routes/preparationCalendar.js. Days and T20 history are always
+  // fetched (and are always independent) by passing [format].
+
+  static Future<PreparationCalendarEntry> createPreparationCalendarEntry({
+    required PrepFormat format,
+    required DateTime currentDate,
+    required DateTime tournamentStart,
+    DateTime? tournamentEnd,
+    required int week,
+    required DateTime savedAt,
+    required String idempotencyKey,
+  }) async {
+    final res = await _send(http.post(
+      Uri.parse('$_baseUrl/preparation-calendar'),
+      headers: await _authHeaders(),
+      body: jsonEncode({
+        'format': format == PrepFormat.t20 ? 't20' : 'days',
+        'currentDate': currentDate.toIso8601String(),
+        'tournamentStart': tournamentStart.toIso8601String(),
+        if (tournamentEnd != null) 'tournamentEnd': tournamentEnd.toIso8601String(),
+        'week': week,
+        'savedAt': savedAt.toIso8601String(),
+        'idempotencyKey': idempotencyKey,
+      }),
+    ));
+    if (res.statusCode != 200 && res.statusCode != 201) {
+      throw Exception(_body(res)['error'] ?? 'Could not save your preparation calendar entry');
+    }
+    return PreparationCalendarEntry.fromJson(_body(res));
+  }
+
+  /// GET /api/preparation-calendar — this athlete's saved history, newest
+  /// first. [format] filters to one format; omitted, both are returned
+  /// (still independent series — never merged into one "latest").
+  static Future<List<PreparationCalendarEntry>> fetchPreparationCalendarHistory({
+    PrepFormat? format,
+    int limit = 50,
+    int skip = 0,
+  }) async {
+    final params = <String, String>{
+      'limit': '$limit', 'skip': '$skip',
+      if (format != null) 'format': format == PrepFormat.t20 ? 't20' : 'days',
+    };
+    final res = await _send(http.get(
+      Uri.parse('$_baseUrl/preparation-calendar').replace(queryParameters: params),
+      headers: await _authHeaders(),
+    ), timeout: _bulkRequestTimeout);
+    if (res.statusCode != 200) {
+      throw Exception(_body(res)['error'] ?? 'Could not load your preparation calendar history');
+    }
+    final list = jsonDecode(res.body) as List<dynamic>;
+    return list.map((e) => PreparationCalendarEntry.fromJson(e as Map<String, dynamic>)).toList();
+  }
+
   // ── Motion Lab (Step 19C.4A) ─────────────────────────────────────────────
   // Client for the server-side Motion Lab eligibility/cooldown API built in
   // Step 19C.3. That backend work is implemented and tested but NOT yet
@@ -593,6 +710,14 @@ class ApiService {
     required DateTime assessedAt,
     required MotionLabResults results,
     required String idempotencyKey,
+    // Scientific-accuracy upgrade metadata — which measurement algorithm and
+    // interpretation-threshold set produced [results]/its findings, plus
+    // capture-acceptance info. All optional/informational; the server never
+    // consults these for eligibility/cooldown decisions. Omitted entirely,
+    // an assessment is simply legacy (see MotionLabAssessment.isLegacy).
+    String? algorithmVersion,
+    String? thresholdVersion,
+    Map<String, dynamic>? captureQuality,
   }) {
     return _motionLab(
       () async => http.post(
@@ -606,6 +731,9 @@ class ApiService {
           'assessedAt': assessedAt.toIso8601String(),
           'idempotencyKey': idempotencyKey,
           'results': results.toJson(),
+          if (algorithmVersion != null) 'algorithmVersion': algorithmVersion,
+          if (thresholdVersion != null) 'thresholdVersion': thresholdVersion,
+          if (captureQuality != null) 'captureQuality': captureQuality,
         }),
       ),
       (res) => MotionLabAssessment.fromJson(_body(res)),

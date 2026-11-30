@@ -229,7 +229,7 @@ class _CricketPlayerDetailsScreenState extends State<CricketPlayerDetailsScreen>
                         color: kTextPrimary, letterSpacing: -0.4, height: 1.2)),
                 const SizedBox(height: 6),
                 const Text(
-                  'Required once, so coaches and your SolidCore profile always reflect who you really are as a player.',
+                  'Required once, so coaches and your SOLIDCORE profile always reflect who you really are as a player.',
                   style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4),
                 ),
                 const SizedBox(height: 16),
@@ -401,7 +401,7 @@ class _CricketPlayerDetailsScreenState extends State<CricketPlayerDetailsScreen>
                     value: _guardianConsent,
                     onChanged: (v) => setState(() => _guardianConsent = v),
                     label: const Text(
-                      'I confirm a parent or guardian is aware of and consents to this player\'s registration on SolidCore AMS.',
+                      'I confirm a parent or guardian is aware of and consents to this player\'s registration on SOLIDCORE AMS.',
                       style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.45),
                     ),
                   ),

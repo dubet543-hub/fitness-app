@@ -5,7 +5,8 @@ const MotionLabCooldown = require('../models/MotionLabCooldown');
 const AppSettings = require('../models/AppSettings');
 const { authenticate } = require('../middleware/auth');
 const { requireFeature } = require('../middleware/entitlements');
-const { TOOLS, validateResults } = require('../utils/motionLab');
+const { requireCricketProfileComplete } = require('../middleware/cricketOnboarding');
+const { TOOLS, validateResults, isPostureAssessmentComplete } = require('../utils/motionLab');
 const { checkEligibility } = require('../utils/motionLabEligibility');
 
 // Bounds the `results` payload so a malformed or hostile client can't push an
@@ -15,6 +16,7 @@ const { checkEligibility } = require('../utils/motionLabEligibility');
 const MAX_RESULTS_BYTES = 20_000;
 
 router.use(authenticate);
+router.use(requireCricketProfileComplete);
 // Subscription-tier feature keys already defined for these tools in
 // utils/entitlements.js. This covers ONLY plan entitlement — the release
 // holdback and the 14-day cooldown are enforced separately below, via the
@@ -45,7 +47,7 @@ router.post('/assessments', async (req, res) => {
     // Never trust a client-supplied ownership or id field — discarded, not
     // merely overwritten, matching routes/bodyComposition.js's convention.
     const { athlete: _ignoredAthlete, _id: _ignoredId, ...body } = req.body;
-    const { tool, assessedAt, results, idempotencyKey } = body;
+    const { tool, assessedAt, results, idempotencyKey, algorithmVersion, thresholdVersion, captureQuality } = body;
 
     if (!TOOLS.includes(tool)) {
       return res.status(400).json({ error: 'Unsupported tool type' });
@@ -73,6 +75,25 @@ router.post('/assessments', async (req, res) => {
     const { valid, error } = validateResults(tool, results);
     if (!valid) {
       return res.status(400).json({ error });
+    }
+
+    // Scientific-accuracy upgrade metadata — optional, informational only,
+    // never consulted for eligibility/cooldown/validity decisions. Absent
+    // entirely from older app builds, which is exactly what marks an
+    // assessment as legacy (see utils/motionLab.js's isLegacyAssessment).
+    if (algorithmVersion !== undefined && (typeof algorithmVersion !== 'string' || algorithmVersion.length > 64)) {
+      return res.status(400).json({ error: 'Invalid algorithmVersion' });
+    }
+    if (thresholdVersion !== undefined && (typeof thresholdVersion !== 'string' || thresholdVersion.length > 64)) {
+      return res.status(400).json({ error: 'Invalid thresholdVersion' });
+    }
+    if (captureQuality !== undefined) {
+      if (captureQuality === null || typeof captureQuality !== 'object' || Array.isArray(captureQuality)) {
+        return res.status(400).json({ error: 'Invalid captureQuality' });
+      }
+      if (Buffer.byteLength(JSON.stringify(captureQuality), 'utf8') > MAX_RESULTS_BYTES) {
+        return res.status(413).json({ error: 'captureQuality payload too large' });
+      }
     }
 
     // ── Idempotency check FIRST ─────────────────────────────────────────
@@ -109,6 +130,15 @@ router.post('/assessments', async (req, res) => {
       });
     }
 
+    // A Posture submission with only ONE view (frontal or sagittal, not
+    // both) is saved below either way — never discarded — but must NOT
+    // consume the 14-day cooldown: the athlete still needs to come back
+    // and capture the missing view, and burning the window on an
+    // incomplete attempt would lock them out of ever completing it until
+    // the next cycle. Running/Bowling have no such partial-submission
+    // concept, so they always consume the gate, same as before.
+    const shouldConsumeCooldown = tool !== 'posture' || isPostureAssessmentComplete(results);
+
     // ── Atomic cooldown gate ─────────────────────────────────────────────
     // A single conditional update on one document, not a find-then-insert
     // sequence: the filter only matches if nextEligibleAt is absent or in
@@ -126,48 +156,69 @@ router.post('/assessments', async (req, res) => {
     // the schema comment on MotionLabCooldown.lockToken for why that matters.
     const myToken = crypto.randomUUID();
 
-    // No `upsert` here on purpose — a filter can only ever match a document
-    // that already exists, so this branch alone can't tell "never used
-    // before" apart from "still in cooldown". That distinction is made
-    // explicitly just below.
     let previousGate;
-    try {
-      previousGate = await MotionLabCooldown.findOneAndUpdate(
-        { athlete: req.user._id, tool, nextEligibleAt: { $lte: now } },
-        { $set: { nextEligibleAt: nextEligible, updatedAt: now, lockToken: myToken } },
-        { new: false },
-      );
-    } catch (err) {
-      return res.status(500).json({ error: 'Could not evaluate cooldown state' });
-    }
+    let gateConsumed = false;
+    if (shouldConsumeCooldown) {
+      // No `upsert` here on purpose — a filter can only ever match a document
+      // that already exists, so this branch alone can't tell "never used
+      // before" apart from "still in cooldown". That distinction is made
+      // explicitly just below.
+      try {
+        previousGate = await MotionLabCooldown.findOneAndUpdate(
+          { athlete: req.user._id, tool, nextEligibleAt: { $lte: now } },
+          { $set: { nextEligibleAt: nextEligible, updatedAt: now, lockToken: myToken } },
+          { new: false },
+        );
+      } catch (err) {
+        return res.status(500).json({ error: 'Could not evaluate cooldown state' });
+      }
 
-    if (!previousGate) {
-      // No existing gate document matched the "eligible now" condition.
-      // Either this athlete has never used this tool before (no document at
-      // all — first use, always allowed, so create the gate now) or an
-      // existing one is still in its cooldown window (reject).
+      if (!previousGate) {
+        // No existing gate document matched the "eligible now" condition.
+        // Either this athlete has never used this tool before (no document at
+        // all — first use, always allowed, so create the gate now) or an
+        // existing one is still in its cooldown window (reject).
+        const current = await MotionLabCooldown.findOne({ athlete: req.user._id, tool });
+        if (current) {
+          return res.status(403).json({
+            error: 'This tool is on cooldown',
+            reasonCode: 'COOLDOWN_ACTIVE',
+            nextAvailableAt: current.nextEligibleAt,
+          });
+        }
+        // First-ever use for this (athlete, tool): create the gate
+        // atomically via its unique index — if two first-ever requests race,
+        // only one insert wins; the other gets a duplicate-key error here and
+        // is correctly told to retry, which will then see the real state.
+        try {
+          await MotionLabCooldown.create({ athlete: req.user._id, tool, nextEligibleAt: nextEligible, updatedAt: now, lockToken: myToken });
+        } catch (err) {
+          if (err.code === 11000) {
+            return res.status(409).json({
+              error: 'This tool was just used from another device — please retry',
+              reasonCode: 'COOLDOWN_RACE',
+            });
+          }
+          throw err;
+        }
+      }
+      gateConsumed = true;
+    } else {
+      // Incomplete posture submission: still respects an EXISTING active
+      // cooldown (started by a prior COMPLETE assessment) — rejected the
+      // same way, so an athlete can't use a one-view submission to sneak
+      // past a cooldown they're already in — but never creates or advances
+      // a gate itself. A plain read is enough here: nothing is mutated, so
+      // there's no race to serialize against (unlike the branch above,
+      // where two concurrent COMPLETE submissions really could both try to
+      // consume/create the same gate).
       const current = await MotionLabCooldown.findOne({ athlete: req.user._id, tool });
-      if (current) {
+      if (current && current.nextEligibleAt > now) {
         return res.status(403).json({
           error: 'This tool is on cooldown',
           reasonCode: 'COOLDOWN_ACTIVE',
           nextAvailableAt: current.nextEligibleAt,
         });
-      }
-      // First-ever use for this (athlete, tool): create the gate
-      // atomically via its unique index — if two first-ever requests race,
-      // only one insert wins; the other gets a duplicate-key error here and
-      // is correctly told to retry, which will then see the real state.
-      try {
-        await MotionLabCooldown.create({ athlete: req.user._id, tool, nextEligibleAt: nextEligible, updatedAt: now, lockToken: myToken });
-      } catch (err) {
-        if (err.code === 11000) {
-          return res.status(409).json({
-            error: 'This tool was just used from another device — please retry',
-            reasonCode: 'COOLDOWN_RACE',
-          });
-        }
-        throw err;
       }
     }
 
@@ -178,6 +229,9 @@ router.post('/assessments', async (req, res) => {
         assessedAt: parsedDate,
         results,
         idempotencyKey: key,
+        ...(algorithmVersion !== undefined ? { algorithmVersion } : {}),
+        ...(thresholdVersion !== undefined ? { thresholdVersion } : {}),
+        ...(captureQuality !== undefined ? { captureQuality } : {}),
       });
       return res.status(201).json(doc);
     } catch (err) {
@@ -188,14 +242,17 @@ router.post('/assessments', async (req, res) => {
       // request has already legitimately moved it on (or removed it), and
       // the rollback must not touch it — see the schema comment for why a
       // blind, unconditional rollback is unsafe even without two literally
-      // concurrent HTTP requests.
-      if (previousGate) {
-        await MotionLabCooldown.updateOne(
-          { athlete: req.user._id, tool, lockToken: myToken },
-          { $set: { nextEligibleAt: previousGate.nextEligibleAt, lockToken: previousGate.lockToken ?? null } },
-        ).catch(() => {}); // best-effort; the original error is what we report
-      } else {
-        await MotionLabCooldown.deleteOne({ athlete: req.user._id, tool, lockToken: myToken }).catch(() => {});
+      // concurrent HTTP requests. Nothing to roll back at all when this
+      // submission never touched the gate (an incomplete Posture view).
+      if (gateConsumed) {
+        if (previousGate) {
+          await MotionLabCooldown.updateOne(
+            { athlete: req.user._id, tool, lockToken: myToken },
+            { $set: { nextEligibleAt: previousGate.nextEligibleAt, lockToken: previousGate.lockToken ?? null } },
+          ).catch(() => {}); // best-effort; the original error is what we report
+        } else {
+          await MotionLabCooldown.deleteOne({ athlete: req.user._id, tool, lockToken: myToken }).catch(() => {});
+        }
       }
       if (err.code === 11000) {
         // A genuine race on the same idempotency key slipped past the

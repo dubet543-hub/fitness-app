@@ -518,7 +518,7 @@ class _TrainingLoadScreenState extends State<TrainingLoadScreen> {
           _historyLine('Skill', r.skills.isEmpty
               ? '—'
               : '${r.skills.length} session${r.skills.length == 1 ? '' : 's'}  ·  load ${r.skillLoad.round()}'),
-          _historyLine('Daily total', 'load ${r.totalLoad.round()}  ·  grade ${r.scaledGrade.toStringAsFixed(1)}'),
+          _historyLine('Daily total', 'load ${r.totalLoad.round()}'),
         ],
       ),
     );

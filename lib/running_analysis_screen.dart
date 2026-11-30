@@ -9,11 +9,22 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import 'services/local_log_store.dart';
 import 'services/motion_lab_sync.dart';
+import 'services/running_findings.dart';
 import 'models/motion_lab_models.dart';
 import 'core/theme.dart';
 import 'widgets/common_widgets.dart';
+import 'widgets/pose_skeleton_painter.dart';
 import 'services/entitlements.dart';
 import 'widgets/feature_gate.dart';
+
+// Which measurement algorithm and interpretation-threshold set produced a
+// saved assessment's `findings` — stored alongside the assessment (server +
+// local cache) so an app build that gets rebuilt with different formulas
+// never silently reinterprets an old, already-saved result. An assessment
+// saved without this (an older app build) is "legacy" — see
+// MotionLabAssessment.isLegacy.
+const String _kRunningAlgorithmVersion = 'running-v2-2026-11-27';
+const String _kRunningThresholdVersion = 'running-thresholds-v1';
 
 // ── Running Metrics Data Model ────────────────────────────────────────────────
 
@@ -55,7 +66,7 @@ class RunningResult {
 
 // ── Phase Enum ────────────────────────────────────────────────────────────────
 
-enum _AnalysisPhase { setup, recording, processing, results }
+enum _AnalysisPhase { setup, recording, processing, results, insufficientMotion }
 
 // ── Main Running Analysis Screen ──────────────────────────────────────────────
 
@@ -73,6 +84,12 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
   bool _isStreaming = false;
   bool _isBusy = false;
   int _frameCount = 0;
+
+  // Latest detected pose, kept for the live skeleton overlay only — never
+  // read by _extractMetrics or any biomechanics/motion-detection logic.
+  List<Pose> _livePoses = [];
+  double _liveImageWidth = 0;
+  double _liveImageHeight = 0;
   String? _cameraError;
   bool _permissionDenied = false;
 
@@ -91,6 +108,28 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
   final List<double> _armSwings = [];
   final List<double> _headPositions = [];
   final List<String> _footStrikes = [];
+
+  // Scientific-accuracy upgrade (PART 5) — per-frame signals feeding
+  // services/running_findings.dart's gait-event detection and Finding
+  // catalogue. Parallel to the accumulators above (same append cadence,
+  // one entry added per successfully-processed frame alongside them), plus
+  // a real wall-clock timestamp per frame so cadence/step-time/stride-time
+  // come from genuine elapsed time, not an assumed frame rate.
+  final List<DateTime> _frameTimestamps = [];
+  final List<double> _kneeFlexionAnglesForFindings = [];
+  final List<double> _ankleHipHorizontalOffsets = [];
+  final List<double> _footStrikeAngles = [];
+  List<Finding> _findings = [];
+
+  // Motion-validation accumulator — NOT a scoring metric, never shown as one
+  // and never feeds RunningMetrics/overallScore. Tracks the hip's vertical
+  // position each frame (normalized by torso height, so it's scale-
+  // invariant across distance-from-camera) purely to tell "the athlete
+  // actually ran" apart from "the athlete stood still in frame" before a
+  // result is ever saved — running produces real vertical hip oscillation
+  // stride to stride; standing still does not.
+  final List<double> _hipVerticalPositions = [];
+  static const double _kMinHipMotionRange = 0.03; // 3% of torso height
 
   late final PoseDetector _poseDetector;
   RunningMetrics? _results;
@@ -165,6 +204,18 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
       final assessedAt = DateTime.tryParse(date);
       if (assessedAt == null) continue;
       try {
+        // Older pending entries (saved before the scientific-accuracy
+        // upgrade) simply have none of these keys — that absence is exactly
+        // what marks the eventual upload as legacy server-side, never
+        // fabricated here.
+        final rawFindings = entry['findings'];
+        final findings = rawFindings is List
+            ? rawFindings
+                .whereType<Map>()
+                .map((f) => Finding.fromJson(f.cast<String, dynamic>()))
+                .toList()
+            : const <Finding>[];
+        final rawCaptureQuality = entry['captureQuality'];
         await MotionLabSyncService.uploadRunning(
           idempotencyKey: key,
           assessedAt: assessedAt,
@@ -177,7 +228,11 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
             footStrike: entry['footStrike'] as String? ?? '',
             cadence: _asDouble(entry['cadence']),
             overallScore: _asDouble(entry['overallScore']),
+            findings: findings,
           ),
+          algorithmVersion: entry['algorithmVersion'] as String?,
+          thresholdVersion: entry['thresholdVersion'] as String?,
+          captureQuality: rawCaptureQuality is Map ? rawCaptureQuality.cast<String, dynamic>() : null,
         );
       } catch (_) {
         // Best-effort — still-pending entries are simply reflected by the
@@ -335,6 +390,11 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     _armSwings.clear();
     _headPositions.clear();
     _footStrikes.clear();
+    _hipVerticalPositions.clear();
+    _frameTimestamps.clear();
+    _kneeFlexionAnglesForFindings.clear();
+    _ankleHipHorizontalOffsets.clear();
+    _footStrikeAngles.clear();
     _frameCount = 0;
     _isBusy = false;
     if (_controller == null || !_controller!.value.isInitialized) return;
@@ -369,7 +429,14 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     _poseDetector.processImage(inputImage).then((poses) {
       if (poses.isNotEmpty) {
         _extractMetrics(poses.first);
-        if (mounted) setState(() => _frameCount++);
+        if (mounted) {
+          setState(() {
+            _frameCount++;
+            _livePoses = poses;
+            _liveImageWidth = image.width.toDouble();
+            _liveImageHeight = image.height.toDouble();
+          });
+        }
       }
     }).catchError((_) {}).whenComplete(() => _isBusy = false);
   }
@@ -456,6 +523,45 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     final trunkAngle = _angleBetweenVectors(trunkVector, verticalRef);
     _trunkLeans.add(trunkAngle);
 
+    // Motion validation only — see _hipVerticalPositions' own doc comment.
+    final torsoHeightForMotion = (shoulderMid.dy - hipMid.dy).abs() + 1;
+    _hipVerticalPositions.add(hipMid.dy / torsoHeightForMotion);
+    // Kept exactly parallel to _hipVerticalPositions (one entry per
+    // processed frame, same gate above) — services/running_findings.dart's
+    // gait-event detection needs a real wall-clock time per sample to
+    // derive genuine steps/min, not an assumed frame rate.
+    _frameTimestamps.add(DateTime.now());
+
+    // Real knee-flexion angle (hip–knee–ankle), ankle-ahead-of-hip offset,
+    // and foot-strike angle — for services/running_findings.dart's Finding
+    // catalogue. These are ADDITIVE signals for the new terminology layer
+    // only; they never feed _kneeDrives/_hipDrops/etc. above, which stay
+    // exactly as they were. NaN is the "not computable this frame" sentinel
+    // (e.g. a landmark was briefly occluded) — kept parallel to
+    // _frameTimestamps rather than skipped, so nearest-sample lookups stay
+    // correctly aligned; see running_findings.dart's _nearestSample.
+    final lFootIndex = pose.landmarks[PoseLandmarkType.leftFootIndex];
+    _kneeFlexionAnglesForFindings.add(
+      (lKnee != null && lAnkle != null)
+          ? _angleBetweenThreePoints(lHip, lKnee, lAnkle)
+          : double.nan,
+    );
+    _ankleHipHorizontalOffsets.add(
+      (lKnee != null && lAnkle != null)
+          ? (lAnkle.x - lHip.x) / (Offset(lHip.x - lAnkle.x, lHip.y - lAnkle.y).distance + 1)
+          : double.nan,
+    );
+    _footStrikeAngles.add(
+      (lHeel != null && lFootIndex != null)
+          // Angle of the heel→forefoot line from horizontal, signed so a
+          // forefoot-raised-above-heel (plantarflexed, forefoot strike)
+          // reads negative and a heel-lower-than-forefoot (dorsiflexed,
+          // rearfoot strike) reads positive — matching the footstrike-angle
+          // convention cited in running_findings.dart.
+          ? atan2(lHeel.y - lFootIndex.y, (lFootIndex.x - lHeel.x).abs() + 1) * 180 / pi
+          : double.nan,
+    );
+
     // Calculate knee drive (max knee height relative to hip)
     if (lKnee != null && rKnee != null) {
       final hipY = hipMid.dy;
@@ -504,7 +610,28 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     }
   }
 
+  /// True when the recording shows real running motion — vertical hip
+  /// oscillation across the window stays at or above [_kMinHipMotionRange]
+  /// (standing still produces far less). Requires enough frames to judge
+  /// at all; too few is treated as "can't tell," not "ran" — same
+  /// direction of caution as every other guard in this flow.
+  bool get _hadSufficientMotion {
+    if (_hipVerticalPositions.length < 15) return false;
+    final minY = _hipVerticalPositions.reduce(min);
+    final maxY = _hipVerticalPositions.reduce(max);
+    return (maxY - minY) >= _kMinHipMotionRange;
+  }
+
   void _analyzeResults() {
+    if (!_hadSufficientMotion) {
+      // Not enough real running motion detected — never save/upload a
+      // "running form" result for a recording where the athlete was
+      // essentially stationary. Nothing in the existing metric
+      // calculations below runs or changes; this is a gate in front of
+      // them, not a change to them.
+      if (mounted) setState(() => _phase = _AnalysisPhase.insufficientMotion);
+      return;
+    }
     final trunkLean = (_trunkLeans.isNotEmpty
         ? _trunkLeans.reduce((a, b) => a + b) / _trunkLeans.length
         : 0.0) as double;
@@ -529,7 +656,26 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
         ? 'unknown'
         : footStrikeMap.entries.reduce((a, b) => a.value > b.value ? a : b).key;
 
-    final cadence = (_frameCount > 0 ? (_frameCount / 10) * 60 : 0.0) as double;
+    // Cadence is now derived in services/running_findings.dart from real
+    // detected foot-contact events and genuine elapsed wall-clock time —
+    // never from processed-frame-count ÷ an assumed 10-second recording
+    // length (the old formula here produced a near-constant number
+    // regardless of how fast, or whether, the athlete actually moved). The
+    // legacy `cadence` field below is still populated — the backend
+    // validator still requires it and existing history/sync code still
+    // reads it — but its value now comes from the SAME real measurement as
+    // the `cadence` Finding, not a separate fabricated figure.
+    final findings = computeRunningFindings(
+      hipVerticalPositions: _hipVerticalPositions,
+      frameTimestamps: _frameTimestamps,
+      trunkLeans: _trunkLeans,
+      kneeFlexionAngles: _kneeFlexionAnglesForFindings,
+      ankleHipHorizontalOffsets: _ankleHipHorizontalOffsets,
+      footStrikeAngles: _footStrikeAngles,
+    );
+    final cadenceFinding = findings.firstWhere((f) => f.id == 'cadence');
+    final cadence = cadenceFinding.value ?? 0.0;
+    _findings = findings;
 
     // Calculate overall score (0-100)
     int issueCount = 0;
@@ -564,6 +710,19 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     final idempotencyKey = MotionLabSyncService.newIdempotencyKey();
     _idempotencyKey = idempotencyKey;
 
+    // Informational capture-acceptance metadata — never consulted for
+    // eligibility/cooldown, purely a record of what this recording achieved
+    // (how many frames/strides the findings above were actually derived
+    // from), so a reviewer can tell a well-supported result from a thin one.
+    final captureQuality = {
+      'view': 'side',
+      'frameCount': _frameCount,
+      'stepEventsDetected': detectStepEvents(
+        hipVerticalPositions: _hipVerticalPositions,
+        timestamps: _frameTimestamps,
+      ).length,
+    };
+
     unawaited(LocalLogStore.addRunningEntry({
       'date': now.toIso8601String(),
       'trunkLean': trunkLean,
@@ -576,6 +735,10 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
       'overallScore': overallScore,
       'idempotencyKey': idempotencyKey,
       'syncStatus': 'pending',
+      'findings': _findings.map((f) => f.toJson()).toList(),
+      'algorithmVersion': _kRunningAlgorithmVersion,
+      'thresholdVersion': _kRunningThresholdVersion,
+      'captureQuality': captureQuality,
     }).then((_) => _uploadToServer(
           idempotencyKey: idempotencyKey,
           assessedAt: now,
@@ -587,6 +750,10 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
           footStrike: dominantStrike,
           cadence: cadence,
           overallScore: overallScore,
+          findings: _findings,
+          algorithmVersion: _kRunningAlgorithmVersion,
+          thresholdVersion: _kRunningThresholdVersion,
+          captureQuality: captureQuality,
         )));
 
     if (mounted) setState(() => _phase = _AnalysisPhase.results);
@@ -608,6 +775,10 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     required String footStrike,
     required double cadence,
     required double overallScore,
+    List<Finding> findings = const [],
+    String? algorithmVersion,
+    String? thresholdVersion,
+    Map<String, dynamic>? captureQuality,
   }) async {
     if (mounted) setState(() => _uploading = true);
     final result = await MotionLabSyncService.uploadRunning(
@@ -622,7 +793,11 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
         footStrike: footStrike,
         cadence: cadence,
         overallScore: overallScore,
+        findings: findings,
       ),
+      algorithmVersion: algorithmVersion,
+      thresholdVersion: thresholdVersion,
+      captureQuality: captureQuality,
     );
     if (!mounted) return;
     setState(() {
@@ -651,6 +826,9 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
       footStrike: r.footStrike,
       cadence: r.cadence,
       overallScore: r.overallScore,
+      findings: _findings,
+      algorithmVersion: _kRunningAlgorithmVersion,
+      thresholdVersion: _kRunningThresholdVersion,
     );
   }
 
@@ -800,7 +978,9 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
               ? _buildRecordingPhase()
               : _phase == _AnalysisPhase.processing
                   ? _buildProcessingPhase()
-                  : _buildResultsPhase(),
+                  : _phase == _AnalysisPhase.insufficientMotion
+                      ? _buildInsufficientMotionPhase()
+                      : _buildResultsPhase(),
     );
   }
 
@@ -1003,6 +1183,13 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
             FullBleedCameraPreview(
               controller: _controller!,
               screenSize: constraints.biggest,
+              child: CustomPaint(
+                painter: PoseSkeletonPainter(
+                  poses: _livePoses,
+                  imageWidth: _liveImageWidth,
+                  imageHeight: _liveImageHeight,
+                ),
+              ),
             ),
 
             // Tap-to-focus ring
@@ -1150,6 +1337,42 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     );
   }
 
+  // ── Insufficient Motion Phase ────────────────────────────────────────────
+
+  Widget _buildInsufficientMotionPhase() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.directions_run_rounded, size: 40, color: kTextMuted),
+            const SizedBox(height: 16),
+            const Text(
+              "Not enough running motion detected",
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: kTextPrimary, letterSpacing: -0.2),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              "This recording didn't show enough movement to analyse running form. Make sure you're actually running (in place or on a treadmill) for the full recording, then try again.",
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4),
+            ),
+            const SizedBox(height: 24),
+            ElevatedButton(
+              onPressed: () {
+                hapticConfirm();
+                setState(() => _phase = _AnalysisPhase.setup);
+              },
+              child: const Text('Try Again'),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
   // ── Results Phase ─────────────────────────────────────────────────────────
 
   Widget _buildResultsPhase() {
@@ -1241,9 +1464,41 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
         ]),
         const SizedBox(height: 6),
         _buildSyncStatusRow(),
-        const SizedBox(height: 12),
+        const SizedBox(height: 16),
 
-        // Overall score
+        // Scientific findings (PART 5/7) — the primary content: each
+        // biomechanical term with its measured value, evidence-based
+        // interpretation, confidence and limitations. Never a single
+        // artificial overall score as the headline, so this comes before
+        // the legacy composite score below.
+        if (_findings.isNotEmpty) ...[
+          const SectionHeader("Findings"),
+          const SizedBox(height: 8),
+          Container(
+            decoration: BoxDecoration(
+              color: kCard,
+              border: Border.all(color: kBorder, width: 0.6),
+              borderRadius: BorderRadius.circular(kRadius),
+            ),
+            child: Column(
+              children: [
+                for (int i = 0; i < _findings.length; i++) ...[
+                  if (i > 0)
+                    const Padding(
+                      padding: EdgeInsets.only(left: 16),
+                      child: Divider(height: 0.6, thickness: 0.6, color: kBorder),
+                    ),
+                  _FindingCard(finding: _findings[i]),
+                ],
+              ],
+            ),
+          ),
+          const SizedBox(height: 20),
+        ],
+
+        // Overall score — a legacy composite heuristic kept for continuity
+        // with earlier saved history, not the primary interpretation layer
+        // above.
         Container(
           padding: const EdgeInsets.fromLTRB(18, 16, 18, 18),
           decoration: BoxDecoration(
@@ -1255,7 +1510,7 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               const Text(
-                "Overall form score",
+                "Overall form score (legacy heuristic)",
                 style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500, color: kTextSecondary),
               ),
               const SizedBox(height: 6),
@@ -1542,6 +1797,135 @@ class _ZoomBtn extends StatelessWidget {
       ),
     );
   }
+}
+
+// ── Finding Card Widget (scientific-accuracy upgrade) ──────────────────────────
+
+Color _interpretationColor(FindingInterpretation s) => switch (s) {
+      FindingInterpretation.withinReference => kSuccess,
+      FindingInterpretation.possibleDeviation => kWarn,
+      FindingInterpretation.reviewSuggested => kWarn,
+      FindingInterpretation.inconclusive => kTextMuted,
+      FindingInterpretation.unavailable => kTextMuted,
+    };
+
+String _interpretationLabel(FindingInterpretation s) => switch (s) {
+      FindingInterpretation.withinReference => 'Within reference range',
+      FindingInterpretation.possibleDeviation => 'Possible deviation',
+      FindingInterpretation.reviewSuggested => 'Review suggested',
+      FindingInterpretation.inconclusive => 'Inconclusive',
+      FindingInterpretation.unavailable => 'Measurement unavailable',
+    };
+
+String _confidenceLabel(FindingConfidence c) => switch (c) {
+      FindingConfidence.high => 'High confidence',
+      FindingConfidence.moderate => 'Moderate confidence',
+      FindingConfidence.low => 'Low confidence',
+      FindingConfidence.unavailable => 'Confidence unavailable',
+    };
+
+/// One structured Finding — biomechanical term, measured value, evidence-
+/// based interpretation, and an expandable technical-details section
+/// (formula/landmarks/reference/limitations) per PART 7's results-screen
+/// spec. Never collapses a finding into a single pass/fail judgement beyond
+/// the 5-state [FindingInterpretation] the finding itself carries.
+class _FindingCard extends StatefulWidget {
+  final Finding finding;
+  const _FindingCard({required this.finding});
+
+  @override
+  State<_FindingCard> createState() => _FindingCardState();
+}
+
+class _FindingCardState extends State<_FindingCard> {
+  bool _expanded = false;
+
+  @override
+  Widget build(BuildContext context) {
+    final f = widget.finding;
+    final color = _interpretationColor(f.interpretationState);
+    final valueText = f.value == null ? '—' : '${f.value!.toStringAsFixed(1)}${f.unit.isEmpty ? '' : ' ${f.unit}'}';
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(f.label,
+                        style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w600, color: kTextPrimary)),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: [
+                        Container(width: 7, height: 7, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+                        const SizedBox(width: 6),
+                        Expanded(
+                          child: Text(_interpretationLabel(f.interpretationState),
+                              style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500, color: kTextSecondary)),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 12),
+              Text(valueText,
+                  style: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.4)),
+            ],
+          ),
+          const SizedBox(height: 8),
+          Text(f.interpretationText, style: const TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4)),
+          const SizedBox(height: 6),
+          Text(_confidenceLabel(f.confidence), style: const TextStyle(fontSize: 12, color: kTextMuted)),
+          const SizedBox(height: 8),
+          GestureDetector(
+            onTap: () => setState(() => _expanded = !_expanded),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(_expanded ? 'Hide technical details' : 'Technical details',
+                    style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600, color: kAccent)),
+                Icon(_expanded ? Icons.expand_less_rounded : Icons.expand_more_rounded, size: 18, color: kAccent),
+              ],
+            ),
+          ),
+          if (_expanded) ...[
+            const SizedBox(height: 8),
+            if (f.formula.isNotEmpty) _TechnicalRow(label: 'Formula', value: f.formula),
+            if (f.landmarksUsed.isNotEmpty) _TechnicalRow(label: 'Landmarks used', value: f.landmarksUsed.join(', ')),
+            if (f.referenceSource.isNotEmpty) _TechnicalRow(label: 'Reference source', value: f.referenceSource),
+            if (f.limitations.isNotEmpty) _TechnicalRow(label: 'Limitations', value: f.limitations),
+          ],
+        ],
+      ),
+    );
+  }
+}
+
+class _TechnicalRow extends StatelessWidget {
+  final String label;
+  final String value;
+  const _TechnicalRow({required this.label, required this.value});
+
+  @override
+  Widget build(BuildContext context) => Padding(
+        padding: const EdgeInsets.only(bottom: 6),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label.toUpperCase(),
+                style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w600, letterSpacing: 0.6, color: kTextMuted)),
+            const SizedBox(height: 2),
+            Text(value, style: const TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.35)),
+          ],
+        ),
+      );
 }
 
 // ── Metric Card Widget ────────────────────────────────────────────────────────

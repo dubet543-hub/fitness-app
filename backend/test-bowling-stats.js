@@ -60,6 +60,9 @@ FakeTrainingSession.aggregate = async (pipeline) => {
 
 stub('./models/TrainingSession', FakeTrainingSession);
 stub('./middleware/entitlements', { requireFeature: () => (req, res, next) => next() });
+// Gate off — this file isn't testing Step 22's onboarding gate, so keep
+// middleware/cricketOnboarding.js's check a no-op (its real default).
+stub('./models/AppSettings', { cricketOnboarding: async () => ({ cricketOnboardingGateEnabled: false }) });
 
 class FakeUser {
   constructor(doc) { Object.assign(this, doc); }

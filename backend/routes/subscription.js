@@ -11,8 +11,10 @@ const {
 const {
   verifyTransaction, paymentsConfiguredApple, AppStoreConfigError,
 } = require('../utils/appstore');
+const { requireCricketProfileComplete } = require('../middleware/cricketOnboarding');
 
 router.use(authenticate);
+router.use(requireCricketProfileComplete);
 
 // GET /api/subscription/me — the signed-in athlete's effective access, plus
 // the plan catalogue so the app can render the paywall/upgrade page from live

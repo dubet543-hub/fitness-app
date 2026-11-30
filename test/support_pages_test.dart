@@ -17,7 +17,7 @@ void main() {
     expect(find.text('Opening licenses…'), findsNothing);
     // LicensePage renders the app name/version it was given, and its own
     // standard "Powered by Flutter" credit.
-    expect(find.text('SolidCore'), findsWidgets);
+    expect(find.text('SOLIDCORE'), findsWidgets);
     expect(find.textContaining('Powered by Flutter'), findsOneWidget);
   });
 }

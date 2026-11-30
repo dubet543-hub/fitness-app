@@ -10,6 +10,12 @@ import 'player_stats_screen.dart';
 import 'workload_monitor_screen.dart' show WorkloadMonitorScreen;
 import '../services/entitlements.dart';
 import '../widgets/feature_gate.dart';
+import '../api_service.dart';
+import '../models/calorie_calculation.dart';
+import '../models/preparation_calendar_entry.dart';
+import '../services/preparation_calendar.dart' show PrepFormat;
+import 'calorie_calculator_screen.dart';
+import 'preparation_calendar_screen.dart';
 
 class HomeTab extends StatefulWidget {
   final String  name;
@@ -333,9 +339,173 @@ class HomeBody extends StatelessWidget {
                 () => const WorkloadMonitorScreen()),
           ),
         ],
+
+        // ── Calorie Calculator / Preparation Calendar ───────────────────────
+        const SizedBox(height: 12),
+        const _CalorieCalculatorCard(),
+        const SizedBox(height: 12),
+        const _PreparationCalendarCard(),
       ],
     );
   }
+}
+
+// ── Calorie Calculator card ───────────────────────────────────────────────
+// Shows the latest saved daily calorie requirement + when it was saved, or
+// an empty state if nothing has been saved yet. Always navigates to the
+// full calculator either way.
+class _CalorieCalculatorCard extends StatefulWidget {
+  const _CalorieCalculatorCard();
+
+  @override
+  State<_CalorieCalculatorCard> createState() => _CalorieCalculatorCardState();
+}
+
+class _CalorieCalculatorCardState extends State<_CalorieCalculatorCard> {
+  CalorieCalculation? _latest;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final history = await ApiService.fetchCalorieCalculationHistory(limit: 1);
+      if (!mounted) return;
+      setState(() { _latest = history.isEmpty ? null : history.first; _loading = false; });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loading = false); // falls back to the empty state — not worth surfacing an error on the Home card
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final latest = _latest;
+    return _Panel(
+      padding: const EdgeInsets.all(16),
+      onTap: () async {
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => const CalorieCalculatorScreen()));
+        _load(); // a Save on the calculator screen should be reflected here on return
+      },
+      child: Row(
+        children: [
+          const Icon(Icons.local_fire_department_rounded, size: 22, color: kOrange),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Calorie Calculator', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary)),
+                const SizedBox(height: 3),
+                if (_loading)
+                  const Text('Loading…', style: TextStyle(fontSize: 13, color: kTextSecondary))
+                else if (latest == null)
+                  const Text('Not calculated yet', style: TextStyle(fontSize: 13, color: kTextSecondary))
+                else
+                  Text(
+                    '${latest.calorieRequirement.toStringAsFixed(0)} kcal/day · updated ${_fmtShortDate(latest.savedAt)}',
+                    style: const TextStyle(fontSize: 13, color: kTextSecondary),
+                  ),
+              ],
+            ),
+          ),
+          const Icon(Icons.chevron_right_rounded, color: kTextMuted, size: 20),
+        ],
+      ),
+    );
+  }
+}
+
+// ── Preparation Calendar card ─────────────────────────────────────────────
+// Shows the MOST RECENTLY SAVED format's week/weeks-remaining/protocol/
+// tournament start date — Days and T20 are independent series, so "latest"
+// is computed per-format (fetched separately) and the newer of the two is
+// what's shown here.
+class _PreparationCalendarCard extends StatefulWidget {
+  const _PreparationCalendarCard();
+
+  @override
+  State<_PreparationCalendarCard> createState() => _PreparationCalendarCardState();
+}
+
+class _PreparationCalendarCardState extends State<_PreparationCalendarCard> {
+  PreparationCalendarEntry? _latest;
+  bool _loading = true;
+
+  @override
+  void initState() {
+    super.initState();
+    _load();
+  }
+
+  Future<void> _load() async {
+    try {
+      final results = await Future.wait([
+        ApiService.fetchPreparationCalendarHistory(format: PrepFormat.days, limit: 1),
+        ApiService.fetchPreparationCalendarHistory(format: PrepFormat.t20, limit: 1),
+      ]);
+      if (!mounted) return;
+      final days = results[0].isEmpty ? null : results[0].first;
+      final t20 = results[1].isEmpty ? null : results[1].first;
+      PreparationCalendarEntry? latest;
+      if (days != null && t20 != null) {
+        latest = days.savedAt.isAfter(t20.savedAt) ? days : t20;
+      } else {
+        latest = days ?? t20;
+      }
+      setState(() { _latest = latest; _loading = false; });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final latest = _latest;
+    return _Panel(
+      padding: const EdgeInsets.all(16),
+      onTap: () async {
+        await Navigator.push(context, MaterialPageRoute(builder: (_) => const PreparationCalendarScreen()));
+        _load();
+      },
+      child: Row(
+        children: [
+          const Icon(Icons.event_note_rounded, size: 22, color: kSky),
+          const SizedBox(width: 14),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Preparation Calendar', style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary)),
+                const SizedBox(height: 3),
+                if (_loading)
+                  const Text('Loading…', style: TextStyle(fontSize: 13, color: kTextSecondary))
+                else if (latest == null)
+                  const Text('Not saved yet', style: TextStyle(fontSize: 13, color: kTextSecondary))
+                else
+                  Text(
+                    '${latest.format == PrepFormat.t20 ? 'T20' : 'Days'} · Wk ${latest.week} · '
+                    '${latest.weeksForPreparation.toStringAsFixed(1)}w to ${_fmtShortDate(latest.tournamentStart)} · ${latest.protocol}',
+                    style: const TextStyle(fontSize: 13, color: kTextSecondary),
+                  ),
+              ],
+            ),
+          ),
+          const Icon(Icons.chevron_right_rounded, color: kTextMuted, size: 20),
+        ],
+      ),
+    );
+  }
+}
+
+String _fmtShortDate(DateTime d) {
+  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  return '${months[d.month - 1]} ${d.day}';
 }
 
 /// Same thresholds the Recovery tab uses for its "Readiness score" card —

@@ -2,8 +2,10 @@ const router          = require('express').Router();
 const TrainingSession = require('../models/TrainingSession');
 const { authenticate } = require('../middleware/auth');
 const { requireFeature } = require('../middleware/entitlements');
+const { requireCricketProfileComplete } = require('../middleware/cricketOnboarding');
 
 router.use(authenticate);
+router.use(requireCricketProfileComplete);
 // Sessions carry the workload, recovery, and load-modulation data — all part
 // of the base plan, so holding any one of those features unlocks the API.
 router.use(requireFeature('workload_monitoring', 'recovery', 'load_modulation'));

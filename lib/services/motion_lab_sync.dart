@@ -40,6 +40,9 @@ class MotionLabSyncService {
     required String idempotencyKey,
     required DateTime assessedAt,
     required PostureResults results,
+    String? algorithmVersion,
+    String? thresholdVersion,
+    Map<String, dynamic>? captureQuality,
   }) async {
     try {
       final saved = await ApiService.createMotionLabAssessment(
@@ -47,6 +50,9 @@ class MotionLabSyncService {
         assessedAt: assessedAt,
         results: results,
         idempotencyKey: idempotencyKey,
+        algorithmVersion: algorithmVersion,
+        thresholdVersion: thresholdVersion,
+        captureQuality: captureQuality,
       );
       await LocalLogStore.updatePostureEntrySyncStatus(
         idempotencyKey: idempotencyKey,
@@ -88,6 +94,9 @@ class MotionLabSyncService {
     required String idempotencyKey,
     required DateTime assessedAt,
     required RunningResults results,
+    String? algorithmVersion,
+    String? thresholdVersion,
+    Map<String, dynamic>? captureQuality,
   }) async {
     try {
       final saved = await ApiService.createMotionLabAssessment(
@@ -95,6 +104,9 @@ class MotionLabSyncService {
         assessedAt: assessedAt,
         results: results,
         idempotencyKey: idempotencyKey,
+        algorithmVersion: algorithmVersion,
+        thresholdVersion: thresholdVersion,
+        captureQuality: captureQuality,
       );
       await LocalLogStore.updateRunningEntrySyncStatus(
         idempotencyKey: idempotencyKey,
@@ -131,6 +143,9 @@ class MotionLabSyncService {
     required String idempotencyKey,
     required DateTime assessedAt,
     required BowlingResults results,
+    String? algorithmVersion,
+    String? thresholdVersion,
+    Map<String, dynamic>? captureQuality,
   }) async {
     try {
       final saved = await ApiService.createMotionLabAssessment(
@@ -138,6 +153,9 @@ class MotionLabSyncService {
         assessedAt: assessedAt,
         results: results,
         idempotencyKey: idempotencyKey,
+        algorithmVersion: algorithmVersion,
+        thresholdVersion: thresholdVersion,
+        captureQuality: captureQuality,
       );
       await LocalLogStore.updateBowlingEntrySyncStatus(
         idempotencyKey: idempotencyKey,

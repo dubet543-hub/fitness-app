@@ -12,8 +12,12 @@ import 'services/motion_lab_sync.dart';
 import 'models/motion_lab_models.dart';
 import 'core/theme.dart';
 import 'widgets/common_widgets.dart';
+import 'widgets/pose_skeleton_painter.dart';
+import 'widgets/finding_card.dart';
 import 'services/entitlements.dart';
 import 'widgets/feature_gate.dart';
+import 'services/posture_capture_validation.dart';
+import 'services/posture_findings.dart';
 
 enum PostureMode { frontal, sagittal }
 
@@ -28,8 +32,6 @@ class PostureGuideScreen extends StatefulWidget {
 }
 
 class _PostureGuideScreenState extends State<PostureGuideScreen> {
-  PostureMode _mode = PostureMode.frontal;
-
   // Surfaces any posture results saved on a previous visit (this session or
   // a prior app run) that never got confirmed by the server — e.g. the user
   // backed out before _uploadToServer finished, or the app was closed while
@@ -55,26 +57,19 @@ class _PostureGuideScreenState extends State<PostureGuideScreen> {
     for (final entry in List.of(_pendingEntries)) {
       final key = entry['idempotencyKey'];
       final date = entry['date'];
-      final mode = entry['mode'];
-      final rawResults = entry['results'];
-      if (key is! String || date is! String || mode is! String || rawResults is! List) continue;
+      if (key is! String || date is! String) continue;
       final assessedAt = DateTime.tryParse(date);
       if (assessedAt == null) continue;
       try {
+        // PostureResults.fromJson understands both the current
+        // {frontal, sagittal} shape and the legacy {mode, results} shape a
+        // still-pending pre-upgrade entry might carry — the extra
+        // bookkeeping keys on `entry` (date, idempotencyKey, ...) are
+        // simply ignored by it.
         await MotionLabSyncService.uploadPosture(
           idempotencyKey: key,
           assessedAt: assessedAt,
-          results: PostureResults(
-            mode: mode,
-            results: rawResults
-                .cast<Map<String, dynamic>>()
-                .map((r) => PostureResultItem(
-                      label: r['label'] as String,
-                      value: r['value'] as String,
-                      detail: r['detail'] as String,
-                    ))
-                .toList(),
-          ),
+          results: PostureResults.fromJson(entry),
         );
       } catch (_) {
         // Best-effort — a still-unreachable backend leaves this entry
@@ -157,62 +152,38 @@ class _PostureGuideScreenState extends State<PostureGuideScreen> {
     ),
   ];
 
-  void _selectMode(PostureMode mode) {
-    if (mode != _mode) hapticSelect();
-    setState(() => _mode = mode);
-  }
-
   @override
   Widget build(BuildContext context) => FeatureGuard(
       feature: FeatureKeys.posture, child: _gatedBody(context));
 
+  // A complete Posture Assessment needs BOTH views — no mode picker: the
+  // guide below explains each view's positioning up front, then one button
+  // starts the two-step capture flow (frontal, then sagittal) that
+  // PostureAssessmentFlow orchestrates.
   Widget _gatedBody(BuildContext context) {
-    final instructions = _mode == PostureMode.frontal
-        ? _frontalInstructions
-        : _sagittalInstructions;
-
     return Scaffold(
       backgroundColor: kBg,
       appBar: AppBar(title: const Text("Posture setup guide")),
       body: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          // Mode selector
-          Padding(
-            padding: const EdgeInsets.fromLTRB(kGutter, 8, kGutter, 0),
-            child: IntrinsicHeight(
-              child: Row(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  _ModeCard(
-                    title: "Frontal view",
-                    subtitle: "Face camera\nShoulder, pelvis, knee alignment",
-                    icon: Icons.accessibility_new_rounded,
-                    selected: _mode == PostureMode.frontal,
-                    onTap: () => _selectMode(PostureMode.frontal),
-                  ),
-                  const SizedBox(width: 10),
-                  _ModeCard(
-                    title: "Sagittal view",
-                    subtitle: "Stand sideways\nForward head, kyphosis, swayback",
-                    icon: Icons.switch_left_rounded,
-                    selected: _mode == PostureMode.sagittal,
-                    onTap: () => _selectMode(PostureMode.sagittal),
-                  ),
-                ],
-              ),
-            ),
-          ),
-
           if (_pendingEntries.isNotEmpty) _buildPendingSyncBanner(),
 
-          // Instructions list
+          // Instructions list — both views, so the athlete knows what's
+          // coming before the camera opens for either capture.
           Expanded(
             child: ListView(
               physics: const BouncingScrollPhysics(),
-              padding: const EdgeInsets.fromLTRB(kGutter, 24, kGutter, 16),
+              padding: const EdgeInsets.fromLTRB(kGutter, 16, kGutter, 16),
               children: [
-                const SectionHeader("Before you start"),
+                const Text(
+                  "A complete assessment needs two views, captured one after "
+                  "the other: frontal (facing the camera), then sagittal "
+                  "(standing sideways).",
+                  style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4),
+                ),
+                const SizedBox(height: 20),
+                const SectionHeader("Step 1 — Frontal view"),
                 const SizedBox(height: 8),
                 DecoratedBox(
                   decoration: BoxDecoration(
@@ -222,13 +193,35 @@ class _PostureGuideScreenState extends State<PostureGuideScreen> {
                   ),
                   child: Column(
                     children: [
-                      for (int i = 0; i < instructions.length; i++) ...[
+                      for (int i = 0; i < _frontalInstructions.length; i++) ...[
                         if (i > 0)
                           const Padding(
                             padding: EdgeInsets.only(left: 54),
                             child: Divider(height: 0.6, thickness: 0.6, color: kBorder),
                           ),
-                        _GuideRow(item: instructions[i]),
+                        _GuideRow(item: _frontalInstructions[i]),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 20),
+                const SectionHeader("Step 2 — Sagittal view"),
+                const SizedBox(height: 8),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: kCard,
+                    borderRadius: BorderRadius.circular(kRadius),
+                    border: Border.all(color: kBorder, width: 0.6),
+                  ),
+                  child: Column(
+                    children: [
+                      for (int i = 0; i < _sagittalInstructions.length; i++) ...[
+                        if (i > 0)
+                          const Padding(
+                            padding: EdgeInsets.only(left: 54),
+                            child: Divider(height: 0.6, thickness: 0.6, color: kBorder),
+                          ),
+                        _GuideRow(item: _sagittalInstructions[i]),
                       ],
                     ],
                   ),
@@ -248,16 +241,12 @@ class _PostureGuideScreenState extends State<PostureGuideScreen> {
                   Navigator.push(
                     context,
                     MaterialPageRoute(
-                      builder: (_) => PostureScreen(mode: _mode),
+                      builder: (_) => const PostureAssessmentFlow(),
                     ),
                   );
                 },
                 icon: const Icon(Icons.camera_alt_outlined, size: 20),
-                label: Text(
-                  _mode == PostureMode.frontal
-                      ? "Start frontal analysis"
-                      : "Start sagittal analysis",
-                ),
+                label: const Text("Start Posture Assessment"),
               ),
             ),
           ),
@@ -305,80 +294,6 @@ class _PostureGuideScreenState extends State<PostureGuideScreen> {
                       style: TextStyle(color: kAccent, fontSize: 13, fontWeight: FontWeight.w600)),
                 ),
             ],
-          ),
-        ),
-      ),
-    );
-  }
-}
-
-class _ModeCard extends StatelessWidget {
-  final String title;
-  final String subtitle;
-  final IconData icon;
-  final bool selected;
-  final VoidCallback onTap;
-
-  const _ModeCard({
-    required this.title,
-    required this.subtitle,
-    required this.icon,
-    required this.selected,
-    required this.onTap,
-  });
-
-  @override
-  Widget build(BuildContext context) {
-    return Expanded(
-      child: Semantics(
-        button: true,
-        selected: selected,
-        child: Material(
-          color: selected ? kCardAlt : kCard,
-          shape: RoundedRectangleBorder(
-            borderRadius: BorderRadius.circular(kRadiusSm),
-            side: BorderSide(
-              color: selected ? kAccent : kBorder,
-              width: selected ? 1 : 0.6,
-            ),
-          ),
-          clipBehavior: Clip.antiAlias,
-          child: InkWell(
-            onTap: onTap,
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 14, 12, 14),
-              child: Column(
-                children: [
-                  Stack(clipBehavior: Clip.none, children: [
-                    Icon(
-                      icon,
-                      color: selected ? kAccent : kTextSecondary,
-                      size: 24,
-                    ),
-                    if (selected)
-                      const Positioned(
-                        right: -6, top: -6,
-                        child: Icon(Icons.check_circle_rounded, color: kAccent, size: 15),
-                      ),
-                  ]),
-                  const SizedBox(height: 8),
-                  Text(
-                    title,
-                    style: TextStyle(
-                      fontWeight: FontWeight.w600,
-                      fontSize: 15,
-                      color: selected ? kTextPrimary : kTextSecondary,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    subtitle,
-                    style: const TextStyle(fontSize: 12, color: kTextSecondary, height: 1.35),
-                    textAlign: TextAlign.center,
-                  ),
-                ],
-              ),
-            ),
           ),
         ),
       ),
@@ -437,8 +352,13 @@ class _GuideItem {
 // ─────────────────────────────────────────────────────────────────────────────
 class PostureScreen extends StatefulWidget {
   final PostureMode mode;
+  /// Called with the captured photo's file path once the shutter succeeds.
+  /// The caller (PostureAssessmentFlow) decides what happens next — this
+  /// screen no longer navigates anywhere on its own, so it can be reused
+  /// for either step of the two-view capture sequence.
+  final ValueChanged<String> onCaptured;
 
-  const PostureScreen({super.key, required this.mode});
+  const PostureScreen({super.key, required this.mode, required this.onCaptured});
 
   @override
   State<PostureScreen> createState() => _PostureScreenState();
@@ -586,15 +506,7 @@ class _PostureScreenState extends State<PostureScreen> with WidgetsBindingObserv
       await _initializeControllerFuture;
       final image = await controller!.takePicture();
       if (!mounted) return;
-      Navigator.push(
-        context,
-        MaterialPageRoute(
-          builder: (_) => PoseResultScreen(
-            imagePath: image.path,
-            mode: widget.mode,
-          ),
-        ),
-      );
+      widget.onCaptured(image.path);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -805,34 +717,205 @@ class PostureResult {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// PoseResultScreen — ML Kit detection + mode-specific analysis
+// PostureAssessmentFlow — orchestrates the mandatory two-step capture
+// (frontal, then sagittal) before handing both photos to
+// PostureAssessmentResultScreen for combined analysis + one save. No
+// internal navigation inside PostureScreen itself any more (see its
+// onCaptured callback) — this is the one place that decides what happens
+// after each capture, so the same camera screen is reusable for either step.
 // ─────────────────────────────────────────────────────────────────────────────
-class PoseResultScreen extends StatefulWidget {
-  final String imagePath;
-  final PostureMode mode;
+enum _FlowStep { frontal, sagittalIntro, sagittal }
 
-  const PoseResultScreen({
+class PostureAssessmentFlow extends StatefulWidget {
+  const PostureAssessmentFlow({super.key});
+
+  @override
+  State<PostureAssessmentFlow> createState() => _PostureAssessmentFlowState();
+}
+
+class _PostureAssessmentFlowState extends State<PostureAssessmentFlow> {
+  _FlowStep _step = _FlowStep.frontal;
+  String? _frontalPath;
+
+  void _onFrontalCaptured(String path) {
+    setState(() {
+      _frontalPath = path;
+      _step = _FlowStep.sagittalIntro;
+    });
+  }
+
+  void _onSagittalCaptured(String path) {
+    Navigator.of(context).pushReplacement(
+      MaterialPageRoute(
+        builder: (_) => PostureAssessmentResultScreen(
+          frontalImagePath: _frontalPath!,
+          sagittalImagePath: path,
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    switch (_step) {
+      case _FlowStep.frontal:
+        return PostureScreen(mode: PostureMode.frontal, onCaptured: _onFrontalCaptured);
+      case _FlowStep.sagittalIntro:
+        return _SagittalIntroScreen(onReady: () => setState(() => _step = _FlowStep.sagittal));
+      case _FlowStep.sagittal:
+        return PostureScreen(mode: PostureMode.sagittal, onCaptured: _onSagittalCaptured);
+    }
+  }
+}
+
+/// Brief interstitial between the two captures — confirms the frontal view
+/// is done and walks through the sagittal view's positioning before the
+/// camera opens again. No back button: going back would discard the
+/// already-captured frontal photo, same "cannot be skipped backwards"
+/// principle as the rest of this mandatory flow.
+class _SagittalIntroScreen extends StatelessWidget {
+  final VoidCallback onReady;
+  const _SagittalIntroScreen({required this.onReady});
+
+  @override
+  Widget build(BuildContext context) {
+    final instructions = _PostureGuideScreenState._sagittalInstructions;
+    return Scaffold(
+      backgroundColor: kBg,
+      appBar: AppBar(
+        automaticallyImplyLeading: false,
+        title: const Text("Frontal view captured"),
+      ),
+      body: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          const Padding(
+            padding: EdgeInsets.fromLTRB(kGutter, 16, kGutter, 0),
+            child: Row(
+              children: [
+                Icon(Icons.check_circle_rounded, color: kSuccess, size: 20),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    "Now: the sagittal (side) view.",
+                    style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          Expanded(
+            child: ListView(
+              physics: const BouncingScrollPhysics(),
+              padding: const EdgeInsets.fromLTRB(kGutter, 20, kGutter, 16),
+              children: [
+                const SectionHeader("Step 2 — Sagittal view"),
+                const SizedBox(height: 8),
+                DecoratedBox(
+                  decoration: BoxDecoration(
+                    color: kCard,
+                    borderRadius: BorderRadius.circular(kRadius),
+                    border: Border.all(color: kBorder, width: 0.6),
+                  ),
+                  child: Column(
+                    children: [
+                      for (int i = 0; i < instructions.length; i++) ...[
+                        if (i > 0)
+                          const Padding(
+                            padding: EdgeInsets.only(left: 54),
+                            child: Divider(height: 0.6, thickness: 0.6, color: kBorder),
+                          ),
+                        _GuideRow(item: instructions[i]),
+                      ],
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SafeArea(
+            top: false,
+            child: Padding(
+              padding: const EdgeInsets.fromLTRB(kGutter, 8, kGutter, 16),
+              child: ElevatedButton.icon(
+                onPressed: () {
+                  hapticConfirm();
+                  onReady();
+                },
+                icon: const Icon(Icons.camera_alt_outlined, size: 20),
+                label: const Text("Capture Sagittal View"),
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+/// One view's detection+analysis outcome — always has something to show
+/// (even a "No Body Detected" result), but [detected] says whether a real
+/// pose was actually found, which is what decides whether this view is
+/// included when the assessment is saved (Phase 7: never a fabricated
+/// stand-in for a missing/failed view).
+class _ViewAnalysis {
+  final ui.Image? decodedImage;
+  final String? displayImagePath;
+  final List<Pose> poses;
+  final List<PostureResult> results;
+  // Scientific-accuracy upgrade: a person being detected (poses.isNotEmpty)
+  // is NOT the same as the capture being USABLE — [captureQuality] is the
+  // separate framing/visibility gate that catches e.g. a face close-up that
+  // still returns (wildly unreliable) extrapolated knee/ankle landmarks.
+  // [findings] is only ever populated when captureQuality.accepted is true.
+  final CaptureQualityResult? captureQuality;
+  final List<Finding> findings;
+  const _ViewAnalysis({
+    required this.decodedImage,
+    required this.displayImagePath,
+    required this.poses,
+    required this.results,
+    this.captureQuality,
+    this.findings = const [],
+  });
+  bool get detected => poses.isNotEmpty;
+  /// True only when a person was detected AND the capture passed the
+  /// framing/visibility quality gate — this (not [detected] alone) is what
+  /// decides whether this view can be saved/counted toward the assessment.
+  bool get qualityAccepted => captureQuality?.accepted ?? false;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PostureAssessmentResultScreen — runs ML Kit detection + the existing
+// mode-specific analysis on BOTH captured photos, shows them as Frontal /
+// Sagittal tabs, and saves+uploads the two views together as ONE Posture
+// Assessment on an explicit "Save Complete Assessment" tap.
+// ─────────────────────────────────────────────────────────────────────────────
+class PostureAssessmentResultScreen extends StatefulWidget {
+  final String frontalImagePath;
+  final String sagittalImagePath;
+
+  const PostureAssessmentResultScreen({
     super.key,
-    required this.imagePath,
-    required this.mode,
+    required this.frontalImagePath,
+    required this.sagittalImagePath,
   });
 
   @override
-  State<PoseResultScreen> createState() => _PoseResultScreenState();
+  State<PostureAssessmentResultScreen> createState() => _PostureAssessmentResultScreenState();
 }
 
-class _PoseResultScreenState extends State<PoseResultScreen> {
-  List<Pose> poses = [];
-  bool isLoading = true;
-  List<PostureResult> results = [];
-  ui.Image? decodedImage;
-  String? _displayImagePath;
-  bool _saved = false;
+class _PostureAssessmentResultScreenState extends State<PostureAssessmentResultScreen>
+    with SingleTickerProviderStateMixin {
+  late final TabController _tabController = TabController(length: 2, vsync: this);
+
+  bool _isLoading = true;
+  _ViewAnalysis? _frontal;
+  _ViewAnalysis? _sagittal;
   DateTime? _assessedAt;
 
-  // Backend sync state for this one completed assessment — independent of
-  // _saved, which only means "written to local history". See
-  // services/motion_lab_sync.dart.
+  bool _saving = false;
+  bool _saved = false;
   String? _idempotencyKey;
   bool _uploading = false;
   MotionLabUploadOutcome? _uploadOutcome;
@@ -842,137 +925,179 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
   @override
   void initState() {
     super.initState();
-    _detectPose();
+    _detectBoth();
   }
 
-  Future<void> _detectPose() async {
+  @override
+  void dispose() {
+    _tabController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _detectBoth() async {
+    // Sequential, not parallel — the native pose detector/platform channel
+    // is safer driven one call at a time, same as the single-view flow
+    // this replaces ever only did.
+    final frontal = await _detectOneView(widget.frontalImagePath, PostureMode.frontal);
+    final sagittal = await _detectOneView(widget.sagittalImagePath, PostureMode.sagittal);
+    if (!mounted) return;
+    setState(() {
+      _frontal = frontal;
+      _sagittal = sagittal;
+      _isLoading = false;
+      _assessedAt = DateTime.now();
+    });
+  }
+
+  /// Exactly the single-view detection the old PoseResultScreen._detectPose
+  /// ran — EXIF-orientation baking, then ML Kit single-image pose
+  /// detection, then the existing mode-specific analysis — just returning
+  /// the outcome instead of setState-ing it directly, so it can run twice.
+  Future<_ViewAnalysis> _detectOneView(String imagePath, PostureMode mode) async {
     try {
-      // ML Kit's file-based pose detector doesn't reliably honor the photo's
-      // EXIF orientation on every platform, which silently rotates every
-      // landmark ~90° from how the photo is actually displayed — e.g. a
-      // level shoulder line reads as ~90° "tilt" instead of ~0°. Bake the
-      // orientation into the pixel data once, up front, and read display,
-      // sizing, and detection all from that same normalized file so they
-      // can never disagree.
-      String path = widget.imagePath;
-      final rawBytes = await File(widget.imagePath).readAsBytes();
+      String path = imagePath;
+      final rawBytes = await File(imagePath).readAsBytes();
       final decodedForBaking = imglib.decodeImage(rawBytes);
       if (decodedForBaking != null) {
         final baked = imglib.bakeOrientation(decodedForBaking);
-        final normalizedPath = '${widget.imagePath}_normalized.jpg';
+        final normalizedPath = '${imagePath}_normalized.jpg';
         await imglib.encodeJpgFile(normalizedPath, baked, quality: 92);
         path = normalizedPath;
       }
 
       final bytes = await File(path).readAsBytes();
       final decoded = await decodeImageFromList(bytes);
-      final detector = PoseDetector(
-        options: PoseDetectorOptions(mode: PoseDetectionMode.single),
-      );
+      final detector = PoseDetector(options: PoseDetectorOptions(mode: PoseDetectionMode.single));
       final inputImage = InputImage.fromFilePath(path);
       final detected = await detector.processImage(inputImage);
       await detector.close();
 
-      if (!mounted) return;
-
-      // Captured once so the on-screen summary and the saved history entry
-      // always agree on exactly when this assessment happened.
-      final now = DateTime.now();
-
-      setState(() {
-        decodedImage = decoded;
-        _displayImagePath = path;
-        poses = detected;
-        isLoading = false;
-        _assessedAt = now;
-
-        if (detected.isEmpty) {
-          results = [
+      if (detected.isEmpty) {
+        return _ViewAnalysis(
+          decodedImage: decoded, displayImagePath: path, poses: detected,
+          results: const [
             PostureResult(
               label: "No Body Detected",
               value: "—",
               detail: "Make sure your full body is visible and well-lit",
               color: kWarn,
             ),
-          ];
-        } else {
-          results = widget.mode == PostureMode.frontal
-              ? _analyzeFrontal(detected.first)
-              : _analyzeSagittal(detected.first);
-        }
-      });
-
-      // Save the measurements to local history — mirrors how body
-      // composition results are persisted immediately after analysis. The
-      // idempotency key is generated and persisted here, BEFORE any
-      // network attempt, so a retry (whether tapped immediately after a
-      // failure or on returning to Posture Analysis after an app restart)
-      // always reuses this exact key rather than minting a new one.
-      if (detected.isNotEmpty) {
-        final mode = widget.mode == PostureMode.frontal ? 'frontal' : 'sagittal';
-        final resultMaps = results
-            .map((r) => {'label': r.label, 'value': r.value, 'detail': r.detail})
-            .toList();
-        final idempotencyKey = MotionLabSyncService.newIdempotencyKey();
-        await LocalLogStore.addPostureEntry({
-          'date': now.toIso8601String(),
-          'mode': mode,
-          'results': resultMaps,
-          'idempotencyKey': idempotencyKey,
-          'syncStatus': 'pending',
-        });
-        if (mounted) {
-          setState(() {
-            _saved = true;
-            _idempotencyKey = idempotencyKey;
-          });
-        }
-        await _uploadToServer(
-          idempotencyKey: idempotencyKey,
-          assessedAt: now,
-          mode: mode,
-          resultMaps: resultMaps,
+          ],
         );
       }
+
+      final pose = detected.first;
+      final imageSize = ui.Size(decoded.width.toDouble(), decoded.height.toDouble());
+      final quality = mode == PostureMode.frontal
+          ? validateFrontalCapture(pose, imageSize)
+          : validateSagittalCapture(pose, imageSize);
+
+      if (!quality.accepted) {
+        return _ViewAnalysis(
+          decodedImage: decoded, displayImagePath: path, poses: detected,
+          results: [
+            PostureResult(
+              label: "Capture Not Usable",
+              value: "—",
+              detail: quality.rejectionReason ?? 'This capture did not meet the framing/visibility requirements.',
+              color: kWarn,
+            ),
+          ],
+          captureQuality: quality,
+        );
+      }
+
+      final legacyResults = mode == PostureMode.frontal ? _analyzeFrontal(pose) : _analyzeSagittal(pose);
+      final findings = mode == PostureMode.frontal ? computeFrontalFindings(pose) : computeSagittalFindings(pose);
+
+      return _ViewAnalysis(
+        decodedImage: decoded, displayImagePath: path, poses: detected,
+        results: legacyResults, captureQuality: quality, findings: findings,
+      );
     } catch (e) {
-      if (!mounted) return;
-      setState(() {
-        isLoading = false;
-        _assessedAt = DateTime.now();
-        results = [
-          PostureResult(
-            label: "Detection Error",
-            value: "Failed",
-            detail: e.toString(),
-            color: kDanger,
-          ),
-        ];
-      });
+      return _ViewAnalysis(
+        decodedImage: null,
+        displayImagePath: null,
+        poses: const [],
+        results: [PostureResult(label: "Detection Error", value: "Failed", detail: e.toString(), color: kDanger)],
+      );
     }
   }
 
-  /// Uploads this one completed assessment to the backend, reusing
-  /// [idempotencyKey] exactly as generated at save time — never a fresh key
-  /// per attempt. Never throws: every outcome, including an unreachable
-  /// backend, updates [_uploadOutcome] for the status row to display rather
-  /// than surfacing as an error dialog — the result is already safe on this
-  /// device either way (see [_saved]).
+  /// Builds the combined PostureResults from whichever view(s) actually
+  /// detected a pose — a view that failed detection is simply absent
+  /// (null), never a fabricated stand-in (Phase 7).
+  PostureResults? _buildAssessment() {
+    final frontal = _frontal;
+    final sagittal = _sagittal;
+    if (frontal == null || sagittal == null) return null;
+    // Only a view that passed the capture-quality gate is ever included —
+    // a detected-but-rejected capture (e.g. a close-up that found a person
+    // but failed framing/visibility checks) contributes nothing, never a
+    // fabricated or partial measurement.
+    final frontalView = frontal.qualityAccepted
+        ? PostureViewResult(results: _mapItems(frontal.results), findings: frontal.findings)
+        : null;
+    final sagittalView = sagittal.qualityAccepted
+        ? PostureViewResult(results: _mapItems(sagittal.results), findings: sagittal.findings)
+        : null;
+    if (frontalView == null && sagittalView == null) return null; // neither view passed the quality gate
+    return PostureResults(frontal: frontalView, sagittal: sagittalView);
+  }
+
+  /// `{frontal: {...}, sagittal: {...}}` capture-quality metadata sent
+  /// alongside the saved assessment — informational only.
+  Map<String, dynamic> _captureQualityPayload() => {
+        if (_frontal?.captureQuality != null) 'frontal': _frontal!.captureQuality!.toJson(),
+        if (_sagittal?.captureQuality != null) 'sagittal': _sagittal!.captureQuality!.toJson(),
+      };
+
+  List<PostureResultItem> _mapItems(List<PostureResult> results) =>
+      results.map((r) => PostureResultItem(label: r.label, value: r.value, detail: r.detail)).toList();
+
+  /// "Save Complete Assessment" — Phase 2's explicit final step. Saves
+  /// locally first (so the result is safe on this device regardless of
+  /// network), then attempts the upload; never throws.
+  Future<void> _saveCompleteAssessment() async {
+    final assessment = _buildAssessment();
+    if (assessment == null || _saving || _saved) return;
+    setState(() => _saving = true);
+    final now = _assessedAt ?? DateTime.now();
+    final idempotencyKey = MotionLabSyncService.newIdempotencyKey();
+    await LocalLogStore.addPostureEntry({
+      'date': now.toIso8601String(),
+      ...assessment.toJson(),
+      'idempotencyKey': idempotencyKey,
+      'syncStatus': 'pending',
+      // Saved locally too (not just sent to the server) so the on-device
+      // history screen can label this as a current-algorithm assessment
+      // without needing a round trip — see
+      // MotionLabHistoryScreen/isLegacyLocalEntry.
+      'algorithmVersion': kPostureAlgorithmVersion,
+      'thresholdVersion': kPostureThresholdVersion,
+    });
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _saved = true;
+      _idempotencyKey = idempotencyKey;
+    });
+    await _uploadToServer(idempotencyKey: idempotencyKey, assessedAt: now, assessment: assessment);
+  }
+
   Future<void> _uploadToServer({
     required String idempotencyKey,
     required DateTime assessedAt,
-    required String mode,
-    required List<Map<String, String>> resultMaps,
+    required PostureResults assessment,
   }) async {
     if (mounted) setState(() => _uploading = true);
     final result = await MotionLabSyncService.uploadPosture(
       idempotencyKey: idempotencyKey,
       assessedAt: assessedAt,
-      results: PostureResults(
-        mode: mode,
-        results: resultMaps
-            .map((m) => PostureResultItem(label: m['label']!, value: m['value']!, detail: m['detail']!))
-            .toList(),
-      ),
+      results: assessment,
+      algorithmVersion: kPostureAlgorithmVersion,
+      thresholdVersion: kPostureThresholdVersion,
+      captureQuality: _captureQualityPayload(),
     );
     if (!mounted) return;
     setState(() {
@@ -983,21 +1108,12 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
     });
   }
 
-  /// Manual retry only — never called automatically. Reuses the same
-  /// idempotency key and the same already-computed results; nothing is
-  /// re-analyzed or re-measured.
   Future<void> _retryUpload() async {
     final key = _idempotencyKey;
-    if (key == null || _uploading) return;
-    await _uploadToServer(
-      idempotencyKey: key,
-      assessedAt: _assessedAt ?? DateTime.now(),
-      mode: widget.mode == PostureMode.frontal ? 'frontal' : 'sagittal',
-      resultMaps: results.map((r) => {'label': r.label, 'value': r.value, 'detail': r.detail}).toList(),
-    );
+    final assessment = _buildAssessment();
+    if (key == null || assessment == null || _uploading) return;
+    await _uploadToServer(idempotencyKey: key, assessedAt: _assessedAt ?? DateTime.now(), assessment: assessment);
   }
-
-  // ── Helpers ──────────────────────────────────────────────────────────────
 
   double _angleFromHorizontal(PoseLandmark a, PoseLandmark b) {
     final dx = (b.x - a.x).abs();
@@ -1119,7 +1235,11 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
       ));
     }
 
-    // 3. Scoliosis Screening
+    // 3. Frontal-Plane Trunk Asymmetry — renamed from "Scoliosis Screen".
+    // A 2D photo's shoulder/hip lateral offset cannot diagnose scoliosis
+    // (a structural spinal curvature), so this is now described as a
+    // visual asymmetry screen only — see computeFrontalFindings for the
+    // fully-attributed version of this same measurement.
     final spineAngle =
         atan2((shoulderMidX - hipMidX).abs(), (shoulderMidY - hipMidY).abs()) *
             180 /
@@ -1128,19 +1248,19 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
       String severity, detail;
       if (spineAngle < 3) {
         severity = 'good';
-        detail = "Spine appears straight";
+        detail = "Trunk appears aligned";
       } else if (spineAngle < 8) {
         severity = 'mild';
         detail = "Slight lateral trunk lean";
       } else if (spineAngle < 15) {
         severity = 'moderate';
-        detail = "Moderate trunk deviation — scoliosis screening recommended";
+        detail = "Moderate trunk asymmetry — not a diagnosis; discuss with a physiotherapist if concerned";
       } else {
         severity = 'severe';
-        detail = "Significant spinal deviation — clinical assessment advised";
+        detail = "Significant trunk asymmetry — not a diagnosis; review with a physiotherapist recommended";
       }
       results.add(PostureResult(
-        label: "Scoliosis Screen",
+        label: "Frontal Trunk Asymmetry",
         value: "${spineAngle.toStringAsFixed(1)}°",
         detail: detail,
         color: _color(severity),
@@ -1315,13 +1435,13 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
         detail = "Head aligned with plumb line";
       } else if (ratio < 0.22) {
         severity = 'mild';
-        detail = "Mild forward head — cervical strain risk";
+        detail = "Mild forward head position relative to shoulders";
       } else if (ratio < 0.40) {
         severity = 'moderate';
         detail = "Moderate forward head posture detected";
       } else {
         severity = 'severe';
-        detail = "Significant forward head — Upper Crossed Syndrome possible";
+        detail = "Significant forward head position — not a diagnosis of any named syndrome";
       }
       results.add(PostureResult(
         label: "Forward Head",
@@ -1446,15 +1566,21 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
       final archH = (heel.y - ankle.y).abs();
       final archRatio = footLen > 0 ? archH / footLen : 0;
 
+      // Not a diagnosis (Pes Planus/Pes Cavus are clinical terms): a
+      // standing side-profile photo, often with footwear on, does not give
+      // a reliable arch-height read — screening language only, and this
+      // whole metric is marked unavailable in the new Findings catalogue
+      // (see computeSagittalFindings) per this upgrade's explicit
+      // instruction not to claim arch-height from an unsuitable camera view.
       String severity, label, detail;
       if (archRatio < 0.20) {
         severity = 'moderate';
-        label = "Pes Planus";
-        detail = "Low arch (flat foot) — check overpronation";
+        label = "Possible Low Arch";
+        detail = "Screening signal only — low confidence from this camera angle, not a diagnosis";
       } else if (archRatio > 0.55) {
         severity = 'moderate';
-        label = "Pes Cavus";
-        detail = "High arch — check supination and ankle stability";
+        label = "Possible High Arch";
+        detail = "Screening signal only — low confidence from this camera angle, not a diagnosis";
       } else {
         severity = 'good';
         label = "Arch Height";
@@ -1470,107 +1596,160 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
 
     return results;
   }
-
   // ── Build ────────────────────────────────────────────────────────────────
 
   @override
   Widget build(BuildContext context) {
+    if (_isLoading) {
+      return Scaffold(
+        appBar: AppBar(title: const Text("Posture Assessment")),
+        body: const Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              CircularProgressIndicator(strokeWidth: 2, color: kAccent),
+              SizedBox(height: 14),
+              Text(
+                "Analyzing both views...",
+                style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary),
+              ),
+              SizedBox(height: 4),
+              Text(
+                "Usually takes a few seconds",
+                style: TextStyle(fontSize: 13, color: kTextSecondary),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final frontal = _frontal!;
+    final sagittal = _sagittal!;
+    final isComplete = frontal.qualityAccepted && sagittal.qualityAccepted;
+    // A view must have both DETECTED a person AND PASSED the capture-quality
+    // gate to count — a close-up or badly-framed photo that still found
+    // (unreliable) landmarks is never good enough on its own.
+    final canSave = frontal.qualityAccepted || sagittal.qualityAccepted;
+    final neitherDetected = !frontal.detected && !sagittal.detected;
+
+    // Nothing usable in either photo — never let this reach the tabbed
+    // review screen (where a placeholder card could read as an actual
+    // result) or leave the athlete looking at a merely-disabled Save
+    // button. Block outright, same treatment Running/Bowling's
+    // insufficient-motion gate already gets. Distinguishes "no person at
+    // all" from "a person was found but the capture didn't meet framing/
+    // visibility requirements" so the retake guidance is actually useful.
+    if (!canSave) {
+      final rejectionReasons = [frontal, sagittal]
+          .where((v) => v.detected && !v.qualityAccepted)
+          .map((v) => v.captureQuality?.rejectionReason)
+          .whereType<String>()
+          .toSet()
+          .toList();
+      return Scaffold(
+        appBar: AppBar(title: const Text("Posture Assessment")),
+        body: Center(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 32),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(
+                  neitherDetected ? Icons.person_off_rounded : Icons.crop_free_rounded,
+                  size: 40, color: kTextMuted,
+                ),
+                const SizedBox(height: 16),
+                Text(
+                  neitherDetected ? "No person detected" : "Capture not usable",
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: kTextPrimary, letterSpacing: -0.2),
+                ),
+                const SizedBox(height: 6),
+                Text(
+                  neitherDetected
+                      ? "We couldn't detect you in either photo. Make sure your full body is visible, well-lit, and centered in frame, then try again."
+                      : rejectionReasons.isNotEmpty
+                          ? rejectionReasons.join('\n\n')
+                          : "Neither photo met the framing/visibility requirements for a reliable reading.",
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4),
+                ),
+                const SizedBox(height: 24),
+                ElevatedButton(
+                  onPressed: () {
+                    hapticConfirm();
+                    Navigator.of(context).pop();
+                  },
+                  child: const Text('Retake Assessment'),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
     return Scaffold(
       appBar: AppBar(
-        title: Text(widget.mode == PostureMode.frontal
-            ? "Frontal result"
-            : "Sagittal result"),
+        title: const Text("Posture Assessment"),
+        bottom: TabBar(
+          controller: _tabController,
+          tabs: const [Tab(text: 'FRONTAL'), Tab(text: 'SAGITTAL')],
+        ),
       ),
       body: Column(
         children: [
-          Expanded(
-            flex: 3,
-            child: decodedImage == null
-                ? const Center(child: CircularProgressIndicator())
-                : Center(
-                    child: FittedBox(
-                      fit: BoxFit.contain,
-                      child: SizedBox(
-                        width: decodedImage!.width.toDouble(),
-                        height: decodedImage!.height.toDouble(),
-                        child: Stack(
-                          children: [
-                            Positioned.fill(
-                              child: Image.file(
-                                File(_displayImagePath ?? widget.imagePath),
-                                fit: BoxFit.fill,
-                              ),
-                            ),
-                            Positioned.fill(
-                              child: CustomPaint(
-                                painter: PosePainter(
-                                  poses: poses,
-                                  imageWidth: decodedImage!.width.toDouble(),
-                                  imageHeight: decodedImage!.height.toDouble(),
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
+          if (!isComplete)
+            Container(
+              width: double.infinity,
+              color: kWarn.withValues(alpha: 0.12),
+              padding: const EdgeInsets.symmetric(horizontal: kGutter, vertical: 10),
+              child: Row(
+                children: [
+                  const Icon(Icons.info_outline_rounded, size: 16, color: kWarn),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      frontal.qualityAccepted
+                          ? 'Incomplete — sagittal view not usable'
+                          : sagittal.qualityAccepted
+                              ? 'Incomplete — frontal view not usable'
+                              : 'Neither view could be analyzed — nothing to save',
+                      style: const TextStyle(color: kTextSecondary, fontSize: 13),
                     ),
                   ),
-          ),
+                ],
+              ),
+            ),
           Expanded(
-            flex: 2,
-            child: isLoading
-                ? const Center(
-                    child: Column(
-                      mainAxisAlignment: MainAxisAlignment.center,
-                      children: [
-                        CircularProgressIndicator(strokeWidth: 2, color: kAccent),
-                        SizedBox(height: 14),
-                        Text(
-                          "Analyzing posture...",
-                          style: TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary),
-                        ),
-                        SizedBox(height: 4),
-                        Text(
-                          "Usually takes a few seconds",
-                          style: TextStyle(fontSize: 13, color: kTextSecondary),
-                        ),
-                      ],
-                    ),
-                  )
-                : ListView(
-                    physics: const BouncingScrollPhysics(),
-                    padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
-                    children: [
-                      _PostureSummaryHeader(
-                        mode: widget.mode,
-                        assessedAt: _assessedAt,
-                        results: results,
-                      ),
-                      const SizedBox(height: 14),
-                      DecoratedBox(
-                        decoration: BoxDecoration(
-                          color: kCard,
-                          borderRadius: BorderRadius.circular(kRadius),
-                          border: Border.all(color: kBorder, width: 0.6),
-                        ),
-                        child: Column(
-                          children: [
-                            for (int i = 0; i < results.length; i++) ...[
-                              if (i > 0)
-                                const Padding(
-                                  padding: EdgeInsets.only(left: 34),
-                                  child: Divider(height: 0.6, thickness: 0.6, color: kBorder),
-                                ),
-                              _PostureResultRow(result: results[i]),
-                            ],
-                          ],
-                        ),
-                      ),
-                    ],
-                  ),
+            child: TabBarView(
+              controller: _tabController,
+              children: [
+                _ViewTab(mode: PostureMode.frontal, analysis: frontal, assessedAt: _assessedAt),
+                _ViewTab(mode: PostureMode.sagittal, analysis: sagittal, assessedAt: _assessedAt),
+              ],
+            ),
           ),
-          if (_saved) _buildSyncStatusRow(),
-          if (!isLoading)
+          if (!_saved)
+            SafeArea(
+              top: false,
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(kGutter, 8, kGutter, 12),
+                child: ElevatedButton(
+                  onPressed: canSave && !_saving ? _saveCompleteAssessment : null,
+                  child: _saving
+                      ? const SizedBox(
+                          width: 20, height: 20,
+                          child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                        )
+                      : const Text("Save Complete Assessment"),
+                ),
+              ),
+            )
+          else
+            _buildSyncStatusRow(),
+          if (_saved)
             const _ConsultBanner(
               specialist: 'Physiotherapist',
               message:
@@ -1581,10 +1760,8 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
     );
   }
 
-  /// The one status row this screen adds for backend sync — reusing the
-  /// exact row this screen already showed for "Saved to history" (same
-  /// icon size, same kTextSecondary caption style) rather than introducing
-  /// a new visual language. No gradients, glows or new surfaces.
+  /// Same status row/visual language the single-view flow already used —
+  /// now describes the whole assessment rather than one view.
   Widget _buildSyncStatusRow() {
     late final IconData icon;
     late final Color iconColor;
@@ -1615,9 +1792,6 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
           iconColor = kWarn;
           label = 'Saved on this device · ${_rejectionLabel()}';
         case null:
-          // Upload hasn't started reporting yet (first frame right after
-          // the local save) — same baseline the row always showed before
-          // sync existed.
           icon = Icons.check_circle_rounded;
           iconColor = kSuccess;
           label = 'Saved to history';
@@ -1637,16 +1811,10 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
         ],
       ),
     );
-    // The full server-provided message (e.g. the exact reason a network
-    // attempt failed) is available on long-press/tooltip rather than
-    // cluttering this one-line status row.
     final message = _uploadMessage;
     return message == null ? row : Tooltip(message: message, child: row);
   }
 
-  /// A short, safe-to-show explanation for a policy rejection — never the
-  /// raw server error text. Cooldown gets the real date when the server
-  /// provided one; everything else gets a generic, honest fallback.
   String _rejectionLabel() {
     final next = _uploadNextAvailableAt;
     if (next != null) {
@@ -1658,6 +1826,104 @@ class _PoseResultScreenState extends State<PoseResultScreen> {
   }
 }
 
+/// One tab's content: photo + plumb-line overlay (when a pose was
+/// detected) and the measurement list — the exact layout the single-view
+/// flow used, just factored out so both tabs share it.
+class _ViewTab extends StatelessWidget {
+  final PostureMode mode;
+  final _ViewAnalysis analysis;
+  final DateTime? assessedAt;
+  const _ViewTab({required this.mode, required this.analysis, required this.assessedAt});
+
+  @override
+  Widget build(BuildContext context) {
+    final decodedImage = analysis.decodedImage;
+    final displayPath = analysis.displayImagePath;
+    return Column(
+      children: [
+        Expanded(
+          flex: 3,
+          child: decodedImage == null || displayPath == null
+              ? const Center(
+                  child: Icon(Icons.image_not_supported_outlined, color: kTextMuted, size: 40),
+                )
+              : Center(
+                  child: FittedBox(
+                    fit: BoxFit.contain,
+                    child: SizedBox(
+                      width: decodedImage.width.toDouble(),
+                      height: decodedImage.height.toDouble(),
+                      child: Stack(
+                        children: [
+                          Positioned.fill(
+                            child: Image.file(File(displayPath), fit: BoxFit.fill),
+                          ),
+                          Positioned.fill(
+                            child: CustomPaint(
+                              painter: PoseSkeletonPainter(
+                                poses: analysis.poses,
+                                imageWidth: decodedImage.width.toDouble(),
+                                imageHeight: decodedImage.height.toDouble(),
+                              ),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+        ),
+        Expanded(
+          flex: 2,
+          child: ListView(
+            physics: const BouncingScrollPhysics(),
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+            children: [
+              _PostureSummaryHeader(mode: mode, assessedAt: assessedAt, results: analysis.results, findings: analysis.findings),
+              if (analysis.findings.isNotEmpty) ...[
+                const SizedBox(height: 10),
+                FindingsSummaryTally(findings: analysis.findings),
+                const SizedBox(height: 14),
+                const Text('FINDINGS', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
+                const SizedBox(height: 8),
+                for (final f in analysis.findings) ...[
+                  FindingCard(finding: f),
+                  const SizedBox(height: 8),
+                ],
+                const SizedBox(height: 10),
+              ],
+              if (analysis.findings.isNotEmpty) ...[
+                const Text('ADDITIONAL DETAIL', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
+                const SizedBox(height: 8),
+              ],
+              DecoratedBox(
+                decoration: BoxDecoration(
+                  color: kCard,
+                  borderRadius: BorderRadius.circular(kRadius),
+                  border: Border.all(color: kBorder, width: 0.6),
+                ),
+                child: Column(
+                  children: [
+                    for (int i = 0; i < analysis.results.length; i++) ...[
+                      if (i > 0)
+                        const Padding(
+                          padding: EdgeInsets.only(left: 34),
+                          child: Divider(height: 0.6, thickness: 0.6, color: kBorder),
+                        ),
+                      _PostureResultRow(result: analysis.results[i]),
+                    ],
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+
 // ─────────────────────────────────────────────────────────────────────────────
 // Assessment summary: mode, real capture date, measurement count and a
 // severity tally — all tallied straight from the already-computed `results`,
@@ -1667,7 +1933,11 @@ class _PostureSummaryHeader extends StatelessWidget {
   final PostureMode mode;
   final DateTime? assessedAt;
   final List<PostureResult> results;
-  const _PostureSummaryHeader({required this.mode, required this.assessedAt, required this.results});
+  final List<Finding> findings;
+  const _PostureSummaryHeader({
+    required this.mode, required this.assessedAt, required this.results,
+    this.findings = const [],
+  });
 
   static const _months = [
     'Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
@@ -1692,10 +1962,18 @@ class _PostureSummaryHeader extends StatelessWidget {
             style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, letterSpacing: 1.1, color: kTextSecondary)),
         const SizedBox(height: 4),
         Text(
-          '$modeLabel analysis${dateLabel.isEmpty ? '' : ' · $dateLabel'} · ${results.length} ${results.length == 1 ? 'measurement' : 'measurements'}',
+          findings.isNotEmpty
+              ? '$modeLabel analysis${dateLabel.isEmpty ? '' : ' · $dateLabel'} · ${findings.length} ${findings.length == 1 ? 'finding' : 'findings'}'
+              : '$modeLabel analysis${dateLabel.isEmpty ? '' : ' · $dateLabel'} · ${results.length} ${results.length == 1 ? 'measurement' : 'measurements'}',
           style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: kTextPrimary),
         ),
-        if (good + watch + flagged > 0) ...[
+        // The colour-tally below is the legacy array's own severity tally;
+        // when the new Findings catalogue is present its own
+        // FindingsSummaryTally (shown by the caller, just below this
+        // header) covers the same role without duplicating/conflicting
+        // counts, so this one is suppressed to avoid showing two
+        // differently-worded tallies for the same view.
+        if (findings.isEmpty && good + watch + flagged > 0) ...[
           const SizedBox(height: 8),
           Wrap(spacing: 14, runSpacing: 6, children: [
             if (good > 0) _tally(kSuccess, good, 'normal'),
@@ -1824,71 +2102,6 @@ class _ConsultBanner extends StatelessWidget {
       ),
     );
   }
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// PosePainter — plumb-line overlay
-// ─────────────────────────────────────────────────────────────────────────────
-class PosePainter extends CustomPainter {
-  final List<Pose> poses;
-  final double imageWidth;
-  final double imageHeight;
-
-  PosePainter({
-    required this.poses,
-    required this.imageWidth,
-    required this.imageHeight,
-  });
-
-  @override
-  void paint(Canvas canvas, Size size) {
-    if (poses.isEmpty) return;
-
-    final pose = poses.first;
-
-    Offset? pt(PoseLandmarkType t) {
-      final lm = pose.landmarks[t];
-      if (lm == null) return null;
-      return Offset(
-        lm.x * size.width / imageWidth,
-        lm.y * size.height / imageHeight,
-      );
-    }
-
-    double? avgX(List<PoseLandmarkType> ts) {
-      final xs = ts.map(pt).whereType<Offset>().map((o) => o.dx).toList();
-      if (xs.isEmpty) return null;
-      return xs.reduce((a, b) => a + b) / xs.length;
-    }
-
-    // Plumb line anchor — a true vertical through the base of support.
-    //  • Sagittal (side): dropped through the lateral malleolus (ankle), the
-    //    classic posture reference that ear, shoulder, hip and knee align over.
-    //  • Frontal: the body midline — midpoint between both ankles — used to read
-    //    left/right symmetry.
-    final plumbX = avgX([PoseLandmarkType.leftAnkle, PoseLandmarkType.rightAnkle]) ??
-        avgX([PoseLandmarkType.leftHeel, PoseLandmarkType.rightHeel]) ??
-        avgX([PoseLandmarkType.leftHip, PoseLandmarkType.rightHip]);
-    if (plumbX == null) return;
-
-    // The plumb line itself: a dashed vertical gravity reference. Colour
-    // only — same anchor math as before (do not touch the positioning).
-    final linePaint = Paint()
-      ..color = kAccent
-      ..strokeWidth = 3
-      ..style = PaintingStyle.stroke;
-    const dash = 14.0, gap = 9.0;
-    for (double y = 0; y < size.height; y += dash + gap) {
-      canvas.drawLine(
-        Offset(plumbX, y),
-        Offset(plumbX, min(y + dash, size.height)),
-        linePaint,
-      );
-    }
-  }
-
-  @override
-  bool shouldRepaint(covariant PosePainter old) => old.poses != poses;
 }
 
 // -- Shared camera control widgets ---------------------------------------------

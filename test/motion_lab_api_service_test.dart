@@ -45,10 +45,11 @@ Map<String, dynamic> postureAssessmentJson({
       'tool': 'posture',
       'assessedAt': '2026-11-18T12:00:00.000Z',
       'results': {
-        'mode': 'frontal',
-        'results': [
-          {'label': 'Shoulder tilt', 'value': '2.1°', 'detail': 'Within normal range'},
-        ],
+        'frontal': {
+          'results': [
+            {'label': 'Shoulder tilt', 'value': '2.1°', 'detail': 'Within normal range'},
+          ],
+        },
       },
       'idempotencyKey': idempotencyKey,
       'createdAt': '2026-11-18T12:00:01.000Z',
@@ -108,17 +109,17 @@ void main() {
         final a = await ApiService.createMotionLabAssessment(
           tool: MotionLabTool.posture,
           assessedAt: DateTime.utc(2026, 11, 18, 12),
-          results: PostureResults(mode: 'frontal', results: const [
+          results: PostureResults(frontal: const PostureViewResult(results: [
             PostureResultItem(label: 'Shoulder tilt', value: '2.1°', detail: 'Within normal range'),
-          ]),
+          ])),
           idempotencyKey: 'key-1',
         );
         expect(a.id, 'a1');
         expect(a.tool, MotionLabTool.posture);
         expect(a.assessedAt, DateTime.parse('2026-11-18T12:00:00.000Z'));
         final results = a.results as PostureResults;
-        expect(results.mode, 'frontal');
-        expect(results.results.single.label, 'Shoulder tilt');
+        expect(results.frontal!.results.single.label, 'Shoulder tilt');
+        expect(results.sagittal, isNull);
       }, (req) async => jsonResponse(postureAssessmentJson(), 201));
     });
 
@@ -272,9 +273,9 @@ void main() {
           ApiService.createMotionLabAssessment(
             tool: MotionLabTool.posture,
             assessedAt: DateTime.now(),
-            results: PostureResults(mode: 'frontal', results: [
+            results: PostureResults(frontal: const PostureViewResult(results: [
               PostureResultItem(label: 'x', value: '1', detail: 'y'),
-            ]),
+            ])),
             idempotencyKey: 'blocked-1',
           ),
           throwsA(isA<MotionLabApiException>()
@@ -347,9 +348,9 @@ void main() {
         final a = await ApiService.createMotionLabAssessment(
           tool: MotionLabTool.posture,
           assessedAt: DateTime.utc(2026, 11, 18, 12),
-          results: PostureResults(mode: 'frontal', results: [
+          results: PostureResults(frontal: const PostureViewResult(results: [
             PostureResultItem(label: 'Shoulder tilt', value: '2.1°', detail: 'Within normal range'),
-          ]),
+          ])),
           idempotencyKey: 'retry-1',
         );
         expect(a.id, 'a1');
@@ -365,9 +366,9 @@ void main() {
           ApiService.createMotionLabAssessment(
             tool: MotionLabTool.posture,
             assessedAt: DateTime.now(),
-            results: PostureResults(mode: 'frontal', results: [
+            results: PostureResults(frontal: const PostureViewResult(results: [
               PostureResultItem(label: 'x', value: '1', detail: 'y'),
-            ]),
+            ])),
             idempotencyKey: 'reused-1',
           ),
           throwsA(isA<MotionLabApiException>()

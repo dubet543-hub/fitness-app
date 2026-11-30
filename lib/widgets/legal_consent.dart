@@ -135,7 +135,7 @@ class TrackingConsentCheckbox extends StatelessWidget {
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(
-            'I agree to SolidCore recording my physical metrics, sleep, and fatigue.',
+            'I agree to SOLIDCORE recording my physical metrics, sleep, and fatigue.',
             style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.45),
           ),
           SizedBox(height: 3),

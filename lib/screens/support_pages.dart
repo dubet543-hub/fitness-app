@@ -43,7 +43,7 @@ class HelpCenterPage extends StatelessWidget {
             _ContactRow(
               icon: Icons.mail_outline_rounded,
               label: 'Email support',
-              onTap: () => _openEmail(context, subject: 'SolidCore support request'),
+              onTap: () => _openEmail(context, subject: 'SOLIDCORE support request'),
             ),
           ]),
         ],
@@ -77,7 +77,7 @@ class _FeedbackPageState extends State<FeedbackPage> {
     }
     await _openEmail(
       context,
-      subject: 'SolidCore feedback — ${_types[_selectedType]}',
+      subject: 'SOLIDCORE feedback — ${_types[_selectedType]}',
       body: _msgCtrl.text.trim(),
     );
     if (mounted) Navigator.pop(context);
@@ -174,7 +174,7 @@ class AboutPage extends StatelessWidget {
               children: [
                 BrandLogo(width: 128),
                 SizedBox(height: 12),
-                Text('SolidCore', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.4)),
+                Text('SOLIDCORE', style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.4)),
                 SizedBox(height: 4),
                 Text('Version 1.0.0 (build 1042)', style: TextStyle(fontSize: 14, color: kTextSecondary)),
               ],
@@ -192,7 +192,7 @@ class AboutPage extends StatelessWidget {
               // theme, since it's just another route on the same Navigator.
               onTap: () => showLicensePage(
                 context: context,
-                applicationName: 'SolidCore',
+                applicationName: 'SOLIDCORE',
                 applicationVersion: '1.0.0 (build 1042)',
               ),
             ),

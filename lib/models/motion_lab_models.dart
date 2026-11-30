@@ -42,6 +42,104 @@ class MotionLabParseException implements Exception {
   String toString() => 'MotionLabParseException: $message';
 }
 
+/// One structured, terminology-backed measurement — the unit the Motion Lab
+/// scientific-accuracy upgrade's interpretation layer is built from. Mirrors
+/// backend/utils/motionLab.js's `validateFinding` field-for-field. Optional
+/// and additive on every tool's results: an assessment with no findings is
+/// simply one saved before this upgrade (or by an older app build) and is
+/// shown as legacy, never rejected or fabricated.
+enum FindingInterpretation {
+  withinReference, possibleDeviation, reviewSuggested, inconclusive, unavailable,
+}
+
+extension FindingInterpretationApi on FindingInterpretation {
+  String get apiValue => switch (this) {
+        FindingInterpretation.withinReference => 'within_reference',
+        FindingInterpretation.possibleDeviation => 'possible_deviation',
+        FindingInterpretation.reviewSuggested => 'review_suggested',
+        FindingInterpretation.inconclusive => 'inconclusive',
+        FindingInterpretation.unavailable => 'unavailable',
+      };
+
+  static FindingInterpretation fromApiValue(String? v) => switch (v) {
+        'within_reference' => FindingInterpretation.withinReference,
+        'possible_deviation' => FindingInterpretation.possibleDeviation,
+        'review_suggested' => FindingInterpretation.reviewSuggested,
+        'inconclusive' => FindingInterpretation.inconclusive,
+        _ => FindingInterpretation.unavailable,
+      };
+}
+
+enum FindingConfidence { high, moderate, low, unavailable }
+
+extension FindingConfidenceApi on FindingConfidence {
+  String get apiValue => name;
+  static FindingConfidence fromApiValue(String? v) => switch (v) {
+        'high' => FindingConfidence.high,
+        'moderate' => FindingConfidence.moderate,
+        'low' => FindingConfidence.low,
+        _ => FindingConfidence.unavailable,
+      };
+}
+
+class Finding {
+  final String id;
+  final String label;
+  final String view;
+  final double? value;
+  final String unit;
+  final FindingInterpretation interpretationState;
+  final String interpretationText;
+  final String formula;
+  final List<String> landmarksUsed;
+  final String referenceSource;
+  final String limitations;
+  final FindingConfidence confidence;
+
+  const Finding({
+    required this.id,
+    required this.label,
+    required this.view,
+    required this.value,
+    required this.unit,
+    required this.interpretationState,
+    required this.interpretationText,
+    required this.formula,
+    required this.landmarksUsed,
+    required this.referenceSource,
+    required this.limitations,
+    required this.confidence,
+  });
+
+  factory Finding.fromJson(Map<String, dynamic> json) => Finding(
+        id: json['id'] as String? ?? '',
+        label: json['label'] as String? ?? '',
+        view: json['view'] as String? ?? '',
+        value: (json['value'] as num?)?.toDouble(),
+        unit: json['unit'] as String? ?? '',
+        interpretationState: FindingInterpretationApi.fromApiValue(json['interpretationState'] as String?),
+        interpretationText: json['interpretationText'] as String? ?? '',
+        formula: json['formula'] as String? ?? '',
+        landmarksUsed: (json['landmarksUsed'] as List?)?.cast<String>() ?? const [],
+        referenceSource: json['referenceSource'] as String? ?? '',
+        limitations: json['limitations'] as String? ?? '',
+        confidence: FindingConfidenceApi.fromApiValue(json['confidence'] as String?),
+      );
+
+  Map<String, dynamic> toJson() => {
+        'id': id, 'label': label, 'view': view, 'value': value, 'unit': unit,
+        'interpretationState': interpretationState.apiValue,
+        'interpretationText': interpretationText, 'formula': formula,
+        'landmarksUsed': landmarksUsed, 'referenceSource': referenceSource,
+        'limitations': limitations, 'confidence': confidence.apiValue,
+      };
+}
+
+List<Finding> _findingsFromJson(dynamic raw) {
+  if (raw is! List) return const [];
+  return raw.map((e) => Finding.fromJson(e as Map<String, dynamic>)).toList(growable: false);
+}
+
 /// One measurement row from a Posture assessment —
 /// `{label, value, detail}` exactly as lib/posture_screen.dart saves it.
 class PostureResultItem {
@@ -74,37 +172,85 @@ abstract class MotionLabResults {
   Map<String, dynamic> toJson();
 }
 
-/// Posture: `{mode: 'frontal'|'sagittal', results: [PostureResultItem, ...]}`.
-class PostureResults extends MotionLabResults {
-  final String mode; // 'frontal' | 'sagittal'
+/// One view's measurement list — `{results: [PostureResultItem, ...], findings: [...]}`.
+/// [findings] is the new terminology/interpretation layer; empty on any
+/// assessment saved before the scientific-accuracy upgrade (legacy).
+class PostureViewResult {
   final List<PostureResultItem> results;
+  final List<Finding> findings;
+  const PostureViewResult({required this.results, this.findings = const []});
 
-  PostureResults({required this.mode, required this.results}) {
-    if (mode != 'frontal' && mode != 'sagittal') {
-      throw MotionLabParseException('Unknown posture mode "$mode"');
+  factory PostureViewResult.fromJson(Map<String, dynamic> json) {
+    final items = json['results'];
+    if (items is! List) {
+      throw const MotionLabParseException('Malformed posture view results');
+    }
+    return PostureViewResult(
+      results: items
+          .map((e) => PostureResultItem.fromJson(e as Map<String, dynamic>))
+          .toList(growable: false),
+      findings: _findingsFromJson(json['findings']),
+    );
+  }
+
+  Map<String, dynamic> toJson() => {
+        'results': results.map((r) => r.toJson()).toList(),
+        if (findings.isNotEmpty) 'findings': findings.map((f) => f.toJson()).toList(),
+      };
+}
+
+/// Posture Assessment — up to two views (frontal, sagittal), saved together:
+/// `{frontal: {results:[...]}, sagittal: {results:[...]}}`. At least one
+/// view is required; either may be absent, which [isComplete] reflects —
+/// never a fabricated stand-in for a missing view (see
+/// backend/utils/motionLab.js's isPostureAssessmentComplete, mirrored here).
+class PostureResults extends MotionLabResults {
+  final PostureViewResult? frontal;
+  final PostureViewResult? sagittal;
+
+  PostureResults({this.frontal, this.sagittal}) {
+    if (frontal == null && sagittal == null) {
+      throw const MotionLabParseException('Posture results must include a frontal and/or sagittal view');
     }
   }
+
+  /// True only when both views are present.
+  bool get isComplete => frontal != null && sagittal != null;
 
   @override
   MotionLabTool get tool => MotionLabTool.posture;
 
   factory PostureResults.fromJson(Map<String, dynamic> json) {
-    final mode = json['mode'];
-    final items = json['results'];
-    if (mode is! String || items is! List) {
-      throw const MotionLabParseException('Malformed posture results payload');
+    // Legacy shape from before frontal+sagittal became one assessment
+    // (`{mode: 'frontal'|'sagittal', results: [...]}`) — a real captured
+    // view from an existing historical record, never fabricated. Normalizes
+    // to the one populated view; the other view stays null, so a pre-
+    // existing single-view assessment is never silently turned into a
+    // "complete" one.
+    if (json.containsKey('mode')) {
+      final mode = json['mode'];
+      final items = json['results'];
+      if (mode is! String || items is! List) {
+        throw const MotionLabParseException('Malformed legacy posture results payload');
+      }
+      final view = PostureViewResult.fromJson({'results': items});
+      if (mode == 'frontal') return PostureResults(frontal: view);
+      if (mode == 'sagittal') return PostureResults(sagittal: view);
+      throw MotionLabParseException('Unknown posture mode "$mode"');
     }
+    final frontalJson = json['frontal'];
+    final sagittalJson = json['sagittal'];
     return PostureResults(
-      mode: mode,
-      results: items
-          .map((e) => PostureResultItem.fromJson(e as Map<String, dynamic>))
-          .toList(growable: false),
+      frontal: frontalJson is Map<String, dynamic> ? PostureViewResult.fromJson(frontalJson) : null,
+      sagittal: sagittalJson is Map<String, dynamic> ? PostureViewResult.fromJson(sagittalJson) : null,
     );
   }
 
   @override
-  Map<String, dynamic> toJson() =>
-      {'mode': mode, 'results': results.map((r) => r.toJson()).toList()};
+  Map<String, dynamic> toJson() => {
+        if (frontal != null) 'frontal': frontal!.toJson(),
+        if (sagittal != null) 'sagittal': sagittal!.toJson(),
+      };
 }
 
 /// Running: trunk lean, knee drive, hip drop, arm swing, head position,
@@ -120,6 +266,7 @@ class RunningResults extends MotionLabResults {
   final String footStrike;
   final double cadence;
   final double overallScore;
+  final List<Finding> findings;
 
   const RunningResults({
     required this.trunkLean,
@@ -130,6 +277,7 @@ class RunningResults extends MotionLabResults {
     required this.footStrike,
     required this.cadence,
     required this.overallScore,
+    this.findings = const [],
   });
 
   @override
@@ -155,6 +303,7 @@ class RunningResults extends MotionLabResults {
       footStrike: footStrike,
       cadence: _num(json, 'cadence'),
       overallScore: _num(json, 'overallScore'),
+      findings: _findingsFromJson(json['findings']),
     );
   }
 
@@ -168,6 +317,7 @@ class RunningResults extends MotionLabResults {
         'footStrike': footStrike,
         'cadence': cadence,
         'overallScore': overallScore,
+        if (findings.isNotEmpty) 'findings': findings.map((f) => f.toJson()).toList(),
       };
 }
 
@@ -182,6 +332,7 @@ class BowlingResults extends MotionLabResults {
   final double frontKnee;
   final double headPosition;
   final double bodyTilt;
+  final List<Finding> findings;
 
   BowlingResults({
     required this.type,
@@ -190,6 +341,7 @@ class BowlingResults extends MotionLabResults {
     required this.frontKnee,
     required this.headPosition,
     required this.bodyTilt,
+    this.findings = const [],
   }) {
     if (type != 'fast' && type != 'spin') {
       throw MotionLabParseException('Unknown bowling type "$type"');
@@ -217,6 +369,7 @@ class BowlingResults extends MotionLabResults {
       frontKnee: _num(json, 'frontKnee'),
       headPosition: _num(json, 'headPosition'),
       bodyTilt: _num(json, 'bodyTilt'),
+      findings: _findingsFromJson(json['findings']),
     );
   }
 
@@ -228,6 +381,7 @@ class BowlingResults extends MotionLabResults {
         'frontKnee': frontKnee,
         'headPosition': headPosition,
         'bodyTilt': bodyTilt,
+        if (findings.isNotEmpty) 'findings': findings.map((f) => f.toJson()).toList(),
       };
 }
 
@@ -256,6 +410,9 @@ class MotionLabAssessment {
   final String idempotencyKey;
   final DateTime? createdAt;
   final DateTime? updatedAt;
+  final String? algorithmVersion;
+  final String? thresholdVersion;
+  final Map<String, dynamic>? captureQuality;
 
   const MotionLabAssessment({
     required this.id,
@@ -266,7 +423,16 @@ class MotionLabAssessment {
     required this.idempotencyKey,
     this.createdAt,
     this.updatedAt,
+    this.algorithmVersion,
+    this.thresholdVersion,
+    this.captureQuality,
   });
+
+  /// True when this record predates the scientific-accuracy upgrade (or was
+  /// saved by an app build that predates it) — the display layer's signal to
+  /// label it "Legacy / Not validated" rather than silently show it as if it
+  /// carried the new interpretation layer.
+  bool get isLegacy => algorithmVersion == null || algorithmVersion!.isEmpty;
 
   factory MotionLabAssessment.fromJson(Map<String, dynamic> json) {
     final id = json['_id'] ?? json['id'];
@@ -301,6 +467,9 @@ class MotionLabAssessment {
       idempotencyKey: idempotencyKey,
       createdAt: _tryParseDate(json['createdAt']),
       updatedAt: _tryParseDate(json['updatedAt']),
+      algorithmVersion: json['algorithmVersion'] as String?,
+      thresholdVersion: json['thresholdVersion'] as String?,
+      captureQuality: json['captureQuality'] as Map<String, dynamic>?,
     );
   }
 }

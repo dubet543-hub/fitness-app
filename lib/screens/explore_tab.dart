@@ -14,7 +14,9 @@ import '../widgets/feature_gate.dart';
 /// Client-side kill switch: Bio Lab is held back from the general release
 /// while it's finished, but must keep working for the Play Store review
 /// account so store review isn't blocked on it. Remove once Bio Lab ships.
-const _bioLabPreviewEmails = {'playreview@solidcoreats.com'};
+const _bioLabPreviewEmails = {
+  'playreview@solidcoreats.com',
+};
 
 class ExploreTab extends StatefulWidget {
   const ExploreTab({super.key});

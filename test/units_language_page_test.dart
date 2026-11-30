@@ -25,7 +25,7 @@ void main() {
       (t) async {
     await pumpLanguage(t);
 
-    expect(find.text('SolidCore is currently available in English only. '
+    expect(find.text('SOLIDCORE is currently available in English only. '
         'More languages are coming soon.'), findsOneWidget);
     expect(find.text('Currently applied'), findsOneWidget);
     expect(find.text('Coming soon'), findsNWidgets(35)); // every non-English row

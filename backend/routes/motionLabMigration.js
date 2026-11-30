@@ -25,7 +25,7 @@ const MotionLabCooldown = require('../models/MotionLabCooldown');
 const MotionLabMigrationAudit = require('../models/MotionLabMigrationAudit');
 const AppSettings = require('../models/AppSettings');
 const User = require('../models/User');
-const { TOOLS, validateResults } = require('../utils/motionLab');
+const { TOOLS, validateResults, normalizeLegacyPostureResults } = require('../utils/motionLab');
 
 const MAX_BATCH_SIZE = 50;
 const MAX_RESULTS_BYTES = 20_000;
@@ -77,7 +77,15 @@ router.post('/migrate', async (req, res) => {
 });
 
 async function migrateOne({ adminId, athleteId, record, cooldownMs, now }) {
-  const { tool, assessedAt: assessedAtRaw, results, idempotencyKey } = record || {};
+  const { tool, assessedAt: assessedAtRaw, results: rawResults, idempotencyKey } = record || {};
+  // A legacy on-device posture record (from before frontal+sagittal became
+  // one assessment) arrives as the old { mode, results } shape — a real
+  // captured view, not fabricated data. Normalized to the current shape
+  // ONCE here, at the migration boundary, so every stored
+  // MotionLabAssessment document — live or migrated — has exactly one
+  // shape downstream; a payload already in the current shape (or any
+  // non-posture tool) passes through unchanged.
+  const results = (tool === 'posture' && normalizeLegacyPostureResults(rawResults)) || rawResults;
   const audit = {
     admin: adminId, athlete: athleteId, tool, idempotencyKey,
     assessedAt: undefined, outcome: '', reason: '', cooldownGateSetTo: undefined,

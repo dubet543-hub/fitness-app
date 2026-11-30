@@ -29,9 +29,9 @@ http.Response jsonResponse(Object body, int status) =>
 
 const _athlete = 'athlete-posture-sync-test';
 
-PostureResults samplePosture() => PostureResults(mode: 'frontal', results: const [
+PostureResults samplePosture() => PostureResults(frontal: const PostureViewResult(results: [
       PostureResultItem(label: 'Shoulder tilt', value: '2.1°', detail: 'Within normal range'),
-    ]);
+    ]));
 
 Map<String, dynamic> savedAssessmentJson(String idempotencyKey, {String id = 'server-1'}) => {
       '_id': id,

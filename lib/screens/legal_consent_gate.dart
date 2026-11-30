@@ -93,7 +93,7 @@ class _LegalConsentGateState extends State<LegalConsentGate> {
                     ]),
                     SizedBox(height: 8),
                     Text(
-                      'SolidCore is a recording and analytical tool for sports '
+                      'SOLIDCORE is a recording and analytical tool for sports '
                       'performance. Its scores, workload ratios, and fatigue '
                       'metrics are not a diagnosis and do not replace advice from '
                       'your physician or physiotherapist, and using it does not '

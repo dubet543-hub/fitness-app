@@ -2,8 +2,10 @@ const router          = require('express').Router();
 const BodyComposition = require('../models/BodyComposition');
 const { authenticate } = require('../middleware/auth');
 const { requireFeature } = require('../middleware/entitlements');
+const { requireCricketProfileComplete } = require('../middleware/cricketOnboarding');
 
 router.use(authenticate);
+router.use(requireCricketProfileComplete);
 router.use(requireFeature('body_composition'));
 
 // POST /api/body-composition  — athlete syncs a computed estimate.

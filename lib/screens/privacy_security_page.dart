@@ -199,7 +199,7 @@ class _PrivacySecurityPageState extends State<PrivacySecurityPage> {
       final box = context.findRenderObject() as RenderBox?;
       await Share.shareXFiles(
         [XFile(xlsxFile.path)],
-        subject: 'My SolidCore data export',
+        subject: 'My SOLIDCORE data export',
         sharePositionOrigin: box == null ? null : box.localToGlobal(Offset.zero) & box.size,
       );
     } catch (e) {
@@ -246,7 +246,7 @@ class _PrivacySecurityPageState extends State<PrivacySecurityPage> {
       'Primary Type(s)', 'Primary Duration (min)', 'Primary RPE',
       'Secondary Type(s)', 'Secondary Duration (min)', 'Secondary RPE',
       'Skill Type(s)', 'Skill Duration (min)', 'Skill RPE',
-      'Total Load', 'Scaled Load (0-10)',
+      'Total Load',
     ];
     for (var c = 0; c < perfHeaders.length; c++) {
       perfSheet.getRangeByIndex(1, c + 1)
@@ -268,7 +268,6 @@ class _PrivacySecurityPageState extends State<PrivacySecurityPage> {
       perfSheet.getRangeByIndex(row, 10).setNumber(_numOrZero(s['skillDuration']));
       perfSheet.getRangeByIndex(row, 11).setNumber(_numOrZero(s['skillRpe']));
       perfSheet.getRangeByIndex(row, 12).setNumber(_numOrZero(s['totalLoad']));
-      perfSheet.getRangeByIndex(row, 13).setNumber(_numOrZero(s['scaledGrade']));
     }
 
     // Native Excel chart bound to the Date/Total Load columns, positioned
@@ -506,7 +505,7 @@ class _PrivacySecurityPageState extends State<PrivacySecurityPage> {
             _ToggleItem(
               icon: Icons.analytics_outlined,
               label: 'Analytics sharing',
-              subtitle: 'Help improve SolidCore',
+              subtitle: 'Help improve SOLIDCORE',
               value: analyticsShare,
               onChanged: (v) { setState(() => analyticsShare = v); _setPref(_kAnalytics, v); },
             ),

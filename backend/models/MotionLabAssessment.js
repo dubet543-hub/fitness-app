@@ -14,6 +14,21 @@ const motionLabAssessmentSchema = new mongoose.Schema({
   tool:           { type: String, required: true, enum: TOOLS },
   assessedAt:     { type: Date, required: true },
   results:        { type: mongoose.Schema.Types.Mixed, required: true },
+  // Scientific-accuracy upgrade (Motion Lab terminology/interpretation
+  // rework): which measurement algorithm and interpretation-threshold set
+  // produced this record. Absent on every assessment saved before the
+  // upgrade — that absence IS the "legacy" marker (see
+  // utils/motionLab.js's isLegacyAssessment). Never backfilled onto old
+  // records: an old record's measurements were never re-derived under the
+  // new algorithm, so claiming a version for it would be a fabricated
+  // retroactive validation, not a real one.
+  algorithmVersion:  { type: String },
+  thresholdVersion:  { type: String },
+  // Per-tool capture-acceptance metadata (framing/visibility checks that
+  // passed before any measurement was computed) — informational, not used
+  // by any eligibility/cooldown logic. Shape is tool-specific and described
+  // alongside each tool's Finding validator in utils/motionLab.js.
+  captureQuality: { type: mongoose.Schema.Types.Mixed },
   // Client-generated, stable per assessment — lets a retried or
   // offline-queued submission be re-sent safely without creating a
   // duplicate record (see the unique index below and routes/motionLab.js).

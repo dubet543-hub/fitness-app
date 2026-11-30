@@ -179,7 +179,16 @@ class LegacyMigrationService {
     try {
       switch (tool) {
         case MotionLabTool.posture:
-          PostureResults.fromJson({'mode': entry['mode'], 'results': entry['results']});
+          // A legacy on-device entry carries the old {mode, results} shape;
+          // one saved by the current dual-view capture flow already has
+          // {frontal, sagittal} — PostureResults.fromJson understands both,
+          // but only when given the shape it actually matches: entry itself
+          // for the current shape, or the reconstructed {mode, results} map
+          // for the old one (entry also carries unrelated bookkeeping keys
+          // like date/idempotencyKey that fromJson must not see as `mode`).
+          entry.containsKey('mode')
+              ? PostureResults.fromJson({'mode': entry['mode'], 'results': entry['results']})
+              : PostureResults.fromJson({'frontal': entry['frontal'], 'sagittal': entry['sagittal']});
         case MotionLabTool.running:
           RunningResults.fromJson(entry);
         case MotionLabTool.bowling:

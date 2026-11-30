@@ -156,7 +156,12 @@ const FakeAudit = {
   create: async (doc) => { state.audits.push(doc); return doc; },
   find: () => ({ sort: () => ({ limit: () => ({ populate: () => ({ populate: async () => state.audits }) }) }) }),
 };
-const FakeSettings = { billing: async () => state.settings };
+const FakeSettings = {
+  billing: async () => state.settings,
+  // Gate off — this file isn't testing Step 22's onboarding gate, so keep
+  // middleware/cricketOnboarding.js's check a no-op (its real default).
+  cricketOnboarding: async () => ({ cricketOnboardingGateEnabled: false }),
+};
 
 function stub(relPath, exports) {
   const full = require.resolve(relPath);

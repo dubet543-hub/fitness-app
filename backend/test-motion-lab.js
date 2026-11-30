@@ -113,6 +113,9 @@ const FakeAppSettings = {
     motionLabPreviewEmails: [],
     motionLabCooldownDays: 14,
   }),
+  // Gate off — this file isn't testing Step 22's onboarding gate, so keep
+  // middleware/cricketOnboarding.js's check a no-op (its real default).
+  cricketOnboarding: async () => ({ cricketOnboardingGateEnabled: false }),
 };
 const FakeMotionLabCooldown = {
   findOne: async () => null, // no athlete is ever reported as on cooldown
@@ -173,8 +176,8 @@ const postureBody = (overrides = {}) => ({
   assessedAt: '2026-11-18T12:00:00.000Z',
   idempotencyKey: 'posture-key-1',
   results: {
-    mode: 'frontal',
-    results: [{ label: 'Shoulder tilt', value: '2.1°', detail: 'Within normal range' }],
+    frontal: { results: [{ label: 'Shoulder tilt', value: '2.1°', detail: 'Within normal range' }] },
+    sagittal: { results: [{ label: 'Forward head', value: '3.4cm', detail: 'Mild' }] },
   },
   ...overrides,
 });

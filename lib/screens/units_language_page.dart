@@ -97,11 +97,11 @@ class _UnitsLanguagePageState extends State<UnitsLanguagePage> {
         children: [
           _Notice(
             text: hasUnappliedPreference
-                ? 'SolidCore is currently available in English only — more '
+                ? 'SOLIDCORE is currently available in English only — more '
                   'languages are coming soon. Your saved preference '
                   '(${_labelFor(_savedPreference)}) is kept and will be '
                   'applied automatically once translations are available.'
-                : 'SolidCore is currently available in English only. More '
+                : 'SOLIDCORE is currently available in English only. More '
                   'languages are coming soon.',
           ),
           const SizedBox(height: 16),

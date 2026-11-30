@@ -107,7 +107,7 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
         'order_id': order['orderId'],
         'amount': order['amountPaise'],
         'currency': 'INR',
-        'name': 'SolidCore AMS',
+        'name': 'SOLIDCORE AMS',
         'description': '${order['planName']} — annual plan',
         if (user != null) 'prefill': {'email': user.email},
         'theme': {'color': '#00CF74'},
@@ -303,7 +303,10 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
                   // feature set almost nobody can use yet. Athletes already
                   // on this plan keep their entitlements; it just isn't
                   // offered as something new to buy.
-                  for (final plan in _ent!.plans.where((p) => p.key != 'solidcore_bio_lab')) ...[
+                  // LOCAL TEST-ONLY: filter disabled so the Bio Lab plan is
+                  // visible while testing against the local dev backend.
+                  // Revert this before committing — it is not meant to ship.
+                  for (final plan in _ent!.plans) ...[
                     _PlanCard(
                       plan: plan,
                       ent: _ent!,
@@ -331,7 +334,7 @@ class _SubscriptionPageState extends State<SubscriptionPage> {
                       // the page above is actually hidden.
                       !(_useAppleIap() ? _ent!.appleEnabled : _ent!.razorpayEnabled)
                           ? 'To start, change, or renew a plan, contact your '
-                            'SolidCore administrator or email '
+                            'SOLIDCORE administrator or email '
                             'support@solidcoreats.com. Changing plans never '
                             'deletes your data.'
                           : _useAppleIap()

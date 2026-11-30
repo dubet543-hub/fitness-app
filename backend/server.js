@@ -46,6 +46,8 @@ app.use(express.static(path.join(__dirname, 'public')));
 app.use('/api/auth', require('./routes/auth'));
 app.use('/api/sessions', require('./routes/sessions'));
 app.use('/api/body-composition', require('./routes/bodyComposition'));
+app.use('/api/calorie-calculator', require('./routes/calorieCalculator'));
+app.use('/api/preparation-calendar', require('./routes/preparationCalendar'));
 app.use('/api/subscription', require('./routes/subscription'));
 app.use('/api/admin', require('./routes/admin'));
 // Motion Lab (Step 19C.2/19C.3) — implemented and tested, including

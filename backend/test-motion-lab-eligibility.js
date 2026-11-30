@@ -146,7 +146,12 @@ const motionLabSettings = {
   motionLabPreviewEmails: ['playreview@solidcoreats.com'],
   motionLabCooldownDays: 14,
 };
-const FakeAppSettings = { motionLab: async () => motionLabSettings };
+const FakeAppSettings = {
+  motionLab: async () => motionLabSettings,
+  // Gate off — this file isn't testing Step 22's onboarding gate, so keep
+  // middleware/cricketOnboarding.js's check a no-op (its real default).
+  cricketOnboarding: async () => ({ cricketOnboardingGateEnabled: false }),
+};
 
 // ── Fake entitlementsFor (subscription features per test user) ─────────────
 
@@ -157,6 +162,7 @@ const FAKE_FEATURES = {
   u_cooldown: ['posture', 'running', 'bowling'],
   u_other: ['posture', 'running', 'bowling'],
   u_rollback: ['posture', 'running', 'bowling'],
+  u_posture_partial: ['posture', 'running', 'bowling'],
 };
 stub('./utils/entitlements', {
   entitlementsFor: async (userId) => ({ features: FAKE_FEATURES[userId] || [] }),
@@ -174,6 +180,7 @@ const FAKE_USERS = {
   u_cooldown:     { _id: 'u_cooldown',     role: 'athlete', active: true, email: 'cooldown@example.com' },
   u_other:        { _id: 'u_other',        role: 'athlete', active: true, email: 'other@example.com' },
   u_rollback:     { _id: 'u_rollback',     role: 'athlete', active: true, email: 'rollback@example.com' },
+  u_posture_partial: { _id: 'u_posture_partial', role: 'athlete', active: true, email: 'posture-partial@example.com' },
 };
 stub('./models/User', { findById: (id) => ({ select: async () => FAKE_USERS[id] || null }) });
 delete require.cache[require.resolve('./middleware/auth')];
@@ -208,7 +215,10 @@ const assessmentBody = (overrides = {}) => ({
   tool: 'posture',
   assessedAt: '2026-11-18T12:00:00.000Z',
   idempotencyKey: `key-${Math.random().toString(36).slice(2)}`,
-  results: { mode: 'frontal', results: [{ label: 'Shoulder tilt', value: '2.1°', detail: 'Within normal range' }] },
+  results: {
+    frontal: { results: [{ label: 'Shoulder tilt', value: '2.1°', detail: 'Within normal range' }] },
+    sagittal: { results: [{ label: 'Forward head', value: '3.4cm', detail: 'Mild' }] },
+  },
   ...overrides,
 });
 
@@ -504,6 +514,73 @@ const assessmentBody = (overrides = {}) => ({
       assert.equal(r.body.eligible, true, 'no local history migration has happened, so this reads as eligible');
       motionLabSettings.motionLabGeneralRelease = false;
     });
+
+  console.log('Posture cooldown is only consumed by a COMPLETE (both-views) assessment:');
+  motionLabSettings.motionLabGeneralRelease = true;
+
+  await check('an incomplete posture submission (frontal only) succeeds but does not start the cooldown', async () => {
+    const r = await call('POST', '/assessments', {
+      token: tokenFor('u_posture_partial'),
+      body: assessmentBody({
+        tool: 'posture', idempotencyKey: 'partial-key-1',
+        results: { frontal: { results: [{ label: 'Shoulder tilt', value: '2.1°', detail: 'x' }] } },
+      }),
+    });
+    assert.equal(r.status, 201);
+    assert.equal(FakeCooldown._find('u_posture_partial', 'posture'), undefined, 'no cooldown gate was created');
+  });
+
+  await check('a second incomplete submission right after the first is also accepted, never blocked', async () => {
+    const r = await call('POST', '/assessments', {
+      token: tokenFor('u_posture_partial'),
+      body: assessmentBody({
+        tool: 'posture', idempotencyKey: 'partial-key-2',
+        results: { sagittal: { results: [{ label: 'Forward head', value: '3.0cm', detail: 'y' }] } },
+      }),
+    });
+    assert.equal(r.status, 201, 'still no cooldown active, since neither prior submission was complete');
+  });
+
+  await check('a COMPLETE submission (both views) does start the cooldown', async () => {
+    const r = await call('POST', '/assessments', {
+      token: tokenFor('u_posture_partial'),
+      body: assessmentBody({
+        tool: 'posture', idempotencyKey: 'complete-key-1',
+        results: {
+          frontal: { results: [{ label: 'Shoulder tilt', value: '2.1°', detail: 'x' }] },
+          sagittal: { results: [{ label: 'Forward head', value: '3.0cm', detail: 'y' }] },
+        },
+      }),
+    });
+    assert.equal(r.status, 201);
+    assert.ok(FakeCooldown._find('u_posture_partial', 'posture'), 'the complete assessment DID create a cooldown gate');
+  });
+
+  await check('a further submission after a complete one IS blocked by the now-active cooldown', async () => {
+    const r = await call('POST', '/assessments', {
+      token: tokenFor('u_posture_partial'),
+      body: assessmentBody({
+        tool: 'posture', idempotencyKey: 'blocked-after-complete',
+        results: { frontal: { results: [{ label: 'Shoulder tilt', value: '1.0°', detail: 'z' }] } },
+      }),
+    });
+    assert.equal(r.status, 403);
+    assert.equal(r.body.reasonCode, 'COOLDOWN_ACTIVE');
+  });
+
+  await check('running (no partial concept) still always consumes the cooldown, unaffected by this change', async () => {
+    const r = await call('POST', '/assessments', {
+      token: tokenFor('u_posture_partial'),
+      body: assessmentBody({
+        tool: 'running', idempotencyKey: 'running-always-consumes',
+        results: { trunkLean: 8, kneeDrive: 61, hipDrop: 3, armSwing: 42, headPosition: 1, footStrike: 'left', cadence: 170, overallScore: 75 },
+      }),
+    });
+    assert.equal(r.status, 201);
+    assert.ok(FakeCooldown._find('u_posture_partial', 'running'), 'running always creates/advances its gate');
+  });
+
+  motionLabSettings.motionLabGeneralRelease = false;
 
   server.close();
   console.log(`\n${passed} check(s) passed.`);

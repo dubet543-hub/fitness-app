@@ -46,6 +46,82 @@ post_install do |installer|
     flutter_additional_ios_build_settings(target)
   end
 
+  # Separate pass, AFTER flutter_additional_ios_build_settings has touched
+  # every target — several pods' umbrella headers (nanopb,
+  # flutter_local_notifications, GoogleToolboxForMac, ...) double-quote-
+  # include their own sibling headers, which a recent Xcode's stricter
+  # framework module check rejects ("expected angle-bracketed instead"),
+  # non-deterministically depending on build order — not something this
+  # project's own code controls. Standard, safe fix for this well-known
+  # CocoaPods issue, applied to the aggregate project AND every target's
+  # xcconfig file (belt-and-braces: the plain build_settings dict alone did
+  # not reliably stick across runs).
+  # ENABLE_MODULE_VERIFIER alone turned out to still race under a parallel
+  # build — a DIFFERENT pod fails each run (nanopb, flutter_local_notifications,
+  # GoogleToolboxForMac, GTMSessionFetcher, ...), which pointed at Xcode 16's
+  # newer "Explicit Modules" build path itself, not just the verifier step
+  # that path added — CLANG_ENABLE_EXPLICIT_MODULES is the setting that
+  # actually turns that whole path off, removing the race at its source
+  # rather than fixing it after the fact per-pod.
+  extra_settings = {
+    'CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES' => 'YES',
+    'ENABLE_MODULE_VERIFIER' => 'NO',
+    'CLANG_ENABLE_EXPLICIT_MODULES' => 'NO',
+  }
+  installer.pods_project.build_configurations.each do |config|
+    extra_settings.each { |k, v| config.build_settings[k] = v }
+  end
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      extra_settings.each { |k, v| config.build_settings[k] = v }
+    end
+  end
+  installer.target_installation_results.pod_target_installation_results.each do |_pod_name, result|
+    result.native_target.build_configurations.each do |config|
+      extra_settings.each { |k, v| config.build_settings[k] = v }
+    end
+    # Belt-and-braces: also write it into each pod target's own xcconfig
+    # file, since that's what Xcode actually reads at build time — the
+    # in-memory build_settings dict above is what CocoaPods normally
+    # serializes into it, but doing both leaves nothing to chance here.
+    xcconfig_path = installer.sandbox.target_support_files_dir(_pod_name) + "#{_pod_name}.xcconfig"
+    if xcconfig_path.exist?
+      xcconfig = File.read(xcconfig_path)
+      unless xcconfig.include?('ENABLE_MODULE_VERIFIER')
+        File.open(xcconfig_path, 'a') do |f|
+          f.puts('ENABLE_MODULE_VERIFIER = NO')
+          f.puts('CLANG_ENABLE_EXPLICIT_MODULES = NO')
+          f.puts('CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES = YES')
+        end
+      end
+    end
+  end
+
   # Enable ML Kit on Apple Silicon simulators, with automatic device switching.
   mlkit_apple_silicon_simulator_patch(installer)
+end
+
+# CocoaPods silently re-enables ENABLE_MODULE_VERIFIER = YES on a subset of
+# pod targets AFTER post_install runs (its own "recommended settings" pass,
+# applied while saving the Pods project) — confirmed by inspecting the
+# generated project.pbxproj, which still had ENABLE_MODULE_VERIFIER = YES on
+# ~45 of 105 build configs even though post_install's extra_settings loop
+# above set it to NO on every target it could see. post_integrate runs after
+# that save, so re-applying and re-saving here is what actually survives to
+# the file Xcode reads.
+post_integrate do |installer|
+  post_integrate_settings = {
+    'ENABLE_MODULE_VERIFIER' => 'NO',
+    'CLANG_ENABLE_EXPLICIT_MODULES' => 'NO',
+    'CLANG_ALLOW_NON_MODULAR_INCLUDES_IN_FRAMEWORK_MODULES' => 'YES',
+  }
+  installer.pods_project.build_configurations.each do |config|
+    post_integrate_settings.each { |k, v| config.build_settings[k] = v }
+  end
+  installer.pods_project.targets.each do |target|
+    target.build_configurations.each do |config|
+      post_integrate_settings.each { |k, v| config.build_settings[k] = v }
+    end
+  end
+  installer.pods_project.save
 end

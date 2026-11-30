@@ -131,8 +131,8 @@ void main() {
       expect(find.text('Privacy policy'), findsOneWidget);
 
       expect(find.text('About'), findsOneWidget);
-      expect(find.text('About SolidCore'), findsOneWidget);
-      expect(find.text('v1.0.0 · SolidCore AMS'), findsOneWidget);
+      expect(find.text('About SOLIDCORE'), findsOneWidget);
+      expect(find.text('v1.0.0 · SOLIDCORE AMS'), findsOneWidget);
     });
 
     for (final destination in [
@@ -142,7 +142,7 @@ void main() {
       ('Send feedback', 'Send feedback'),
       ('Terms & conditions', 'Terms & conditions'),
       ('Privacy policy', 'Privacy policy'),
-      ('About SolidCore', 'About'),
+      ('About SOLIDCORE', 'About'),
     ]) {
       testWidgets("tapping '${destination.$1}' opens its screen", (t) async {
         await pumpProfile(t);

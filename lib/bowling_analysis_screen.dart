@@ -9,17 +9,26 @@ import 'package:google_mlkit_pose_detection/google_mlkit_pose_detection.dart';
 
 import 'services/local_log_store.dart';
 import 'services/motion_lab_sync.dart';
+import 'services/bowling_findings.dart';
 import 'models/motion_lab_models.dart';
 import 'core/theme.dart';
 import 'widgets/common_widgets.dart';
+import 'widgets/pose_skeleton_painter.dart';
 import 'services/entitlements.dart';
 import 'widgets/feature_gate.dart';
+
+/// Current measurement algorithm / interpretation-threshold set — bumped
+/// whenever the Finding catalogue or its formulas change. Sent with every
+/// new assessment (see _computeResults); an older/legacy assessment has no
+/// such field at all (see MotionLabAssessment.isLegacy).
+const String kBowlingAlgorithmVersion = 'bowling-v2-2026-11-27';
+const String kBowlingThresholdVersion = 'bowling-thresholds-v1-2026-11-27';
 
 // ── Enums ─────────────────────────────────────────────────────────────────────
 
 enum BowlingType { fast, spin }
 
-enum _Phase { typeSelect, setup, recording, processing, results }
+enum _Phase { typeSelect, setup, recording, processing, results, insufficientMotion }
 
 // ── Data ──────────────────────────────────────────────────────────────────────
 
@@ -31,6 +40,7 @@ class _BowlingMetrics {
   final double headPosition;
   final double bodyTilt;
   final int framesAnalyzed;
+  final List<Finding> findings;
 
   const _BowlingMetrics({
     required this.type,
@@ -40,21 +50,10 @@ class _BowlingMetrics {
     required this.headPosition,
     required this.bodyTilt,
     required this.framesAnalyzed,
+    required this.findings,
   });
 }
 
-class _Info {
-  final Color color;
-  final String label;
-  final String tip;
-  const _Info(this.color, this.label, this.tip);
-}
-
-class _OverallInfo {
-  final Color color;
-  final String label;
-  const _OverallInfo(this.color, this.label);
-}
 
 // ── Screen ────────────────────────────────────────────────────────────────────
 
@@ -74,6 +73,12 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
   bool _isStreaming = false;
   bool _isBusy = false;
   int _frameCount = 0;
+
+  // Latest detected pose, kept for the live skeleton overlay only — never
+  // read by _extractMetrics or any biomechanics/motion-detection logic.
+  List<Pose> _livePoses = [];
+  double _liveImageWidth = 0;
+  double _liveImageHeight = 0;
   String? _cameraError;
   bool _permissionDenied = false;
 
@@ -90,6 +95,26 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
   final List<double> _frontKnees = [];
   final List<double> _headPositions = [];
   final List<double> _bodyTilts = [];
+  // Exploratory bowling-arm elbow-angle estimate — see
+  // services/bowling_findings.dart's file header for why this is never an
+  // ICC legality determination.
+  final List<double> _elbowAngles = [];
+
+  // Motion validation only — a stationary recording (no actual bowling
+  // action) still lets ML Kit detect a pose every frame, so frame count
+  // alone can't tell "stood still" apart from "bowled". A genuine bowling
+  // action swings the arm from down by the side up through release, which
+  // _armArcs already tracks (wrist elevation above the shoulder line, in
+  // degrees) — reusing it here means no new landmark tracking, no change
+  // to the biomechanics calculation itself, and no new per-frame list.
+  static const double _kMinArmArcRange = 25.0; // degrees
+
+  bool get _hadSufficientMotion {
+    if (_armArcs.length < 15) return false;
+    final minArc = _armArcs.reduce(min);
+    final maxArc = _armArcs.reduce(max);
+    return (maxArc - minArc) >= _kMinArmArcRange;
+  }
 
   _BowlingMetrics? _results;
   late final PoseDetector _poseDetector;
@@ -362,7 +387,14 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
     _poseDetector.processImage(inputImage).then((poses) {
       if (poses.isNotEmpty) {
         _extractMetrics(poses.first);
-        if (mounted) setState(() => _frameCount++);
+        if (mounted) {
+          setState(() {
+            _frameCount++;
+            _livePoses = poses;
+            _liveImageWidth = image.width.toDouble();
+            _liveImageHeight = image.height.toDouble();
+          });
+        }
       }
     }).catchError((_) {}).whenComplete(() => _isBusy = false);
   }
@@ -441,6 +473,8 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
     final rAnkle = p(PoseLandmarkType.rightAnkle);
     final lWrist = p(PoseLandmarkType.leftWrist);
     final rWrist = p(PoseLandmarkType.rightWrist);
+    final lElbow = p(PoseLandmarkType.leftElbow);
+    final rElbow = p(PoseLandmarkType.rightElbow);
     final lEar = p(PoseLandmarkType.leftEar);
     final rEar = p(PoseLandmarkType.rightEar);
 
@@ -462,6 +496,16 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
       final arcRatio = (shoulderY - highWristY) / trunkH;
       _armArcs.add((arcRatio * 90).clamp(-20.0, 90.0));
     }
+
+    // 2b. Bowling-arm elbow angle — exploratory estimate only (see
+    // services/bowling_findings.dart). Kept in sync with 2's "higher wrist"
+    // side selection so both describe the same arm each frame.
+    final elbow = elbowAngleForFrame(
+      lShoulderX: ls.x, lShoulderY: ls.y, rShoulderX: rs.x, rShoulderY: rs.y,
+      lElbowX: lElbow?.x, lElbowY: lElbow?.y, rElbowX: rElbow?.x, rElbowY: rElbow?.y,
+      lWristX: lWrist?.x, lWristY: lWrist?.y, rWristX: rWrist?.x, rWristY: rWrist?.y,
+    );
+    if (elbow != null) _elbowAngles.add(elbow);
 
     // 3. Front knee angle — the lower (planted) leg at delivery
     if (lKnee != null && rKnee != null && lAnkle != null && rAnkle != null) {
@@ -501,6 +545,23 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
       );
       return;
     }
+    if (!_hadSufficientMotion) {
+      // Never saved, never uploaded, never touches the cooldown — exactly
+      // like a complete bowling attempt is required before the gate below
+      // is ever reached.
+      setState(() => _phase = _Phase.insufficientMotion);
+      return;
+    }
+    final type = _bowlingType == BowlingType.fast ? 'fast' : 'spin';
+    final findings = computeBowlingFindings(
+      bowlingTypeLabel: type,
+      trunkLeans: _trunkLeans,
+      armArcs: _armArcs,
+      frontKnees: _frontKnees,
+      headPositions: _headPositions,
+      bodyTilts: _bodyTilts,
+      elbowAngles: _elbowAngles,
+    );
     _results = _BowlingMetrics(
       type: _bowlingType,
       trunkLean: _avg(_trunkLeans),
@@ -509,12 +570,12 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
       headPosition: _avg(_headPositions),
       bodyTilt: _avg(_bodyTilts),
       framesAnalyzed: _frameCount,
+      findings: findings,
     );
     // Captured once so the on-screen summary and the saved history entry
     // always agree on exactly when this assessment happened.
     final now = DateTime.now();
     _assessedAt = now;
-    final type = _bowlingType == BowlingType.fast ? 'fast' : 'spin';
 
     // Generated and persisted BEFORE any network attempt, so a retry always
     // reuses this exact key rather than minting a new one.
@@ -531,6 +592,9 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
       'bodyTilt': _results!.bodyTilt,
       'idempotencyKey': idempotencyKey,
       'syncStatus': 'pending',
+      'algorithmVersion': kBowlingAlgorithmVersion,
+      'thresholdVersion': kBowlingThresholdVersion,
+      'findings': findings.map((f) => f.toJson()).toList(),
     }).then((_) => _uploadToServer(
           idempotencyKey: idempotencyKey,
           assessedAt: now,
@@ -540,6 +604,7 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
           frontKnee: _results!.frontKnee,
           headPosition: _results!.headPosition,
           bodyTilt: _results!.bodyTilt,
+          findings: findings,
         )));
     setState(() => _phase = _Phase.results);
   }
@@ -555,6 +620,7 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
     required double frontKnee,
     required double headPosition,
     required double bodyTilt,
+    required List<Finding> findings,
   }) async {
     if (mounted) setState(() => _uploading = true);
     final result = await MotionLabSyncService.uploadBowling(
@@ -567,7 +633,15 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
         frontKnee: frontKnee,
         headPosition: headPosition,
         bodyTilt: bodyTilt,
+        findings: findings,
       ),
+      algorithmVersion: kBowlingAlgorithmVersion,
+      thresholdVersion: kBowlingThresholdVersion,
+      captureQuality: {
+        'framesAnalyzed': _frameCount,
+        'armArcRangeDeg': _armArcs.isEmpty ? null : (_armArcs.reduce(max) - _armArcs.reduce(min)),
+        'bowlingType': type,
+      },
     );
     if (!mounted) return;
     setState(() {
@@ -593,6 +667,7 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
       frontKnee: r.frontKnee,
       headPosition: r.headPosition,
       bodyTilt: r.bodyTilt,
+      findings: r.findings,
     );
   }
 
@@ -625,7 +700,42 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
         _Phase.recording => _buildRecording(),
         _Phase.processing => _buildProcessing(),
         _Phase.results => _buildResults(),
+        _Phase.insufficientMotion => _buildInsufficientMotionPhase(),
       },
+    );
+  }
+
+  Widget _buildInsufficientMotionPhase() {
+    return Center(
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 32),
+        child: Column(
+          mainAxisAlignment: MainAxisAlignment.center,
+          children: [
+            const Icon(Icons.sports_cricket_rounded, size: 40, color: kTextMuted),
+            const SizedBox(height: 16),
+            const Text(
+              "Not enough bowling action detected",
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: kTextPrimary, letterSpacing: -0.2),
+            ),
+            const SizedBox(height: 6),
+            const Text(
+              "This recording didn't show enough arm motion to analyse a delivery. Make sure you bowl a full delivery, from run-up through release, for the whole recording, then try again.",
+              textAlign: TextAlign.center,
+              style: TextStyle(fontSize: 14, color: kTextSecondary, height: 1.4),
+            ),
+            const SizedBox(height: 24),
+            ElevatedButton(
+              onPressed: () {
+                hapticConfirm();
+                setState(() => _phase = _Phase.setup);
+              },
+              child: const Text('Try Again'),
+            ),
+          ],
+        ),
+      ),
     );
   }
 
@@ -852,6 +962,13 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
             FullBleedCameraPreview(
               controller: _ctrl!,
               screenSize: constraints.biggest,
+              child: CustomPaint(
+                painter: PoseSkeletonPainter(
+                  poses: _livePoses,
+                  imageWidth: _liveImageWidth,
+                  imageHeight: _liveImageHeight,
+                ),
+              ),
             ),
 
             // Tap-to-focus ring
@@ -1004,34 +1121,18 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
 
   // ── Results ───────────────────────────────────────────────────────────────
 
-  /// Same _Info calls _fastCards/_spinCards already make per card — reused
-  /// here only to tally colours for the summary, not to add any new
-  /// judgement beyond what each card already independently computes.
-  List<_Info> _infosFor(_BowlingMetrics m) => m.type == BowlingType.fast
-      ? [
-          _trunkFast(m.trunkLean),
-          _armFast(m.armArc),
-          _kneeFast(m.frontKnee),
-          _headInfo(m.headPosition),
-          _tiltFast(m.bodyTilt),
-        ]
-      : [
-          _trunkSpin(m.trunkLean),
-          _armSpin(m.armArc),
-          _kneeSpin(m.frontKnee),
-          _headInfo(m.headPosition),
-          _tiltSpin(m.bodyTilt),
-        ];
-
   Widget _buildResults() {
     final m = _results!;
     final isFast = m.type == BowlingType.fast;
-    final overall = _overallFeedback(m);
-    final cards = isFast ? _fastCards(m) : _spinCards(m);
-    final infos = _infosFor(m);
-    final goodCount = infos.where((i) => i.color == kSuccess).length;
-    final watchCount = infos.where((i) => i.color == kWarn).length;
-    final flaggedCount = infos.where((i) => i.color == kDanger).length;
+    final findings = m.findings;
+    final measuredCount = findings.where((f) => f.value != null).length;
+    final reviewCount = findings
+        .where((f) =>
+            f.interpretationState == FindingInterpretation.possibleDeviation ||
+            f.interpretationState == FindingInterpretation.reviewSuggested)
+        .length;
+    final unavailableCount =
+        findings.where((f) => f.interpretationState == FindingInterpretation.unavailable).length;
 
     return ListView(
       physics: const BouncingScrollPhysics(),
@@ -1041,67 +1142,31 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
         Semantics(
           header: true,
           child: Text(
-            isFast ? "Fast bowling results" : "Spin bowling results",
+            isFast ? "Fast bowling analysis" : "Spin bowling analysis",
             style: const TextStyle(fontSize: 22, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.4),
           ),
         ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            Container(
-              width: 8,
-              height: 8,
-              decoration: BoxDecoration(color: overall.color, shape: BoxShape.circle),
-            ),
-            const SizedBox(width: 8),
-            Expanded(
-              child: Text(
-                overall.label,
-                style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w500, color: kTextPrimary),
-              ),
-            ),
-          ],
-        ),
-        const SizedBox(height: 2),
+        const SizedBox(height: 4),
         Text(
           "${m.framesAnalyzed} frames analysed"
           "${_assessedAt == null ? '' : ' · ${_fmtAssessedDate(_assessedAt!)}'}",
           style: const TextStyle(fontSize: 13, color: kTextSecondary),
         ),
-        if (goodCount + watchCount + flaggedCount > 0) ...[
-          const SizedBox(height: 8),
-          Wrap(spacing: 14, runSpacing: 6, children: [
-            if (goodCount > 0) _summaryTally(kSuccess, goodCount, 'good'),
-            if (watchCount > 0) _summaryTally(kWarn, watchCount, 'to watch'),
-            if (flaggedCount > 0) _summaryTally(kDanger, flaggedCount, 'flagged'),
-          ]),
-        ],
+        const SizedBox(height: 8),
+        // Assessment summary — measurement counts only. No single artificial
+        // overall score: each finding carries its own evidence-based
+        // interpretation state (see services/bowling_findings.dart).
+        Wrap(spacing: 14, runSpacing: 6, children: [
+          _summaryTally(kTextSecondary, measuredCount, 'measured'),
+          if (reviewCount > 0) _summaryTally(kWarn, reviewCount, 'worth a look'),
+          if (unavailableCount > 0) _summaryTally(kTextMuted, unavailableCount, 'not measurable'),
+        ]),
         const SizedBox(height: 6),
         _buildSyncStatusRow(),
         const SizedBox(height: 14),
 
-        // Metric rows
-        Container(
-          decoration: BoxDecoration(
-            color: kCard,
-            borderRadius: BorderRadius.circular(kRadius),
-            border: Border.all(color: kBorder, width: 0.6),
-          ),
-          child: Column(
-            children: [
-              for (int i = 0; i < cards.length; i++) ...[
-                if (i > 0)
-                  const Padding(
-                    padding: EdgeInsets.only(left: 16),
-                    child: Divider(height: 0.6, thickness: 0.6, color: kBorder),
-                  ),
-                cards[i],
-              ],
-            ],
-          ),
-        ),
+        for (final f in findings) _findingCard(f),
 
-        const SizedBox(height: 16),
         // Consult-specialist advisory
         Container(
           padding: const EdgeInsets.all(14),
@@ -1117,7 +1182,9 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
               SizedBox(width: 12),
               Expanded(
                 child: Text(
-                  'This analysis flags difficulties in your bowling action only. Consult your Bowling Coach to address them.',
+                  'This is a 2D screening estimate from a single smartphone camera — not a '
+                  'clinical, performance, or ICC legality assessment. Discuss these '
+                  'observations with your bowling coach.',
                   style: TextStyle(fontSize: 13, color: kTextSecondary, height: 1.4),
                 ),
               ),
@@ -1157,232 +1224,102 @@ class _BowlingAnalysisScreenState extends State<BowlingAnalysisScreen> with Widg
     );
   }
 
-  // ── Metric card builders ──────────────────────────────────────────────────
+  // ── Finding cards ────────────────────────────────────────────────────────
+  // PART 4's 5-state interpretation system, replacing the old fixed
+  // good/watch/flagged thresholds (which, for front-knee angle and low arm
+  // elevation, asserted "high injury risk" with no citable source — removed;
+  // see services/bowling_findings.dart for the sourced replacement).
 
-  List<Widget> _fastCards(_BowlingMetrics m) => [
-        _card(
-          title: "Trunk lean",
-          value: "${m.trunkLean.toStringAsFixed(1)}°",
-          ideal: "Ideal: 15–25°",
-          info: _trunkFast(m.trunkLean),
-        ),
-        _card(
-          title: "Bowling arm arc",
-          value: _arcLabel(m.armArc),
-          ideal: "Ideal: high arm action (> 45°)",
-          info: _armFast(m.armArc),
-        ),
-        _card(
-          title: "Front knee angle",
-          value: "${m.frontKnee.toStringAsFixed(1)}°",
-          ideal: "Ideal: 150–175° (braced leg)",
-          info: _kneeFast(m.frontKnee),
-        ),
-        _card(
-          title: "Head position",
-          value: "${m.headPosition.toStringAsFixed(1)}°",
-          ideal: "Ideal: < 8° forward tilt",
-          info: _headInfo(m.headPosition),
-        ),
-        _card(
-          title: "Shoulder tilt",
-          value: "${m.bodyTilt.toStringAsFixed(1)}°",
-          ideal: "Ideal: 10–25° (side-on action)",
-          info: _tiltFast(m.bodyTilt),
-        ),
-      ];
+  static Color _interpretationColor(FindingInterpretation s) => switch (s) {
+        FindingInterpretation.withinReference => kSuccess,
+        FindingInterpretation.possibleDeviation => kWarn,
+        FindingInterpretation.reviewSuggested => kDanger,
+        FindingInterpretation.inconclusive => kTextMuted,
+        FindingInterpretation.unavailable => kTextMuted,
+      };
 
-  List<Widget> _spinCards(_BowlingMetrics m) => [
-        _card(
-          title: "Body rotation",
-          value: "${m.trunkLean.toStringAsFixed(1)}°",
-          ideal: "Ideal: 10–20° at delivery",
-          info: _trunkSpin(m.trunkLean),
-        ),
-        _card(
-          title: "Bowling arm arc",
-          value: _arcLabel(m.armArc),
-          ideal: "Ideal: full arc over shoulder",
-          info: _armSpin(m.armArc),
-        ),
-        _card(
-          title: "Pivot / hip drive",
-          value: "${m.frontKnee.toStringAsFixed(1)}°",
-          ideal: "Ideal: > 140° pivot",
-          info: _kneeSpin(m.frontKnee),
-        ),
-        _card(
-          title: "Head position",
-          value: "${m.headPosition.toStringAsFixed(1)}°",
-          ideal: "Ideal: < 8° forward tilt",
-          info: _headInfo(m.headPosition),
-        ),
-        _card(
-          title: "Release tilt",
-          value: "${m.bodyTilt.toStringAsFixed(1)}°",
-          ideal: "Ideal: 5–15° lateral tilt",
-          info: _tiltSpin(m.bodyTilt),
-        ),
-      ];
+  static String _interpretationLabel(FindingInterpretation s) => switch (s) {
+        FindingInterpretation.withinReference => 'Within reference range',
+        FindingInterpretation.possibleDeviation => 'Possible deviation detected',
+        FindingInterpretation.reviewSuggested => 'Review suggested',
+        FindingInterpretation.inconclusive => 'Inconclusive',
+        FindingInterpretation.unavailable => 'Measurement unavailable',
+      };
 
-  Widget _card({
-    required String title,
-    required String value,
-    required String ideal,
-    required _Info info,
-  }) {
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(16, 14, 16, 14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
+  Widget _findingCard(Finding f) {
+    final color = _interpretationColor(f.interpretationState);
+    return Container(
+      margin: const EdgeInsets.only(bottom: 10),
+      decoration: BoxDecoration(
+        color: kCard,
+        borderRadius: BorderRadius.circular(kRadius),
+        border: Border.all(color: kBorder, width: 0.6),
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Theme(
+        data: Theme.of(context).copyWith(dividerColor: Colors.transparent),
+        child: ExpansionTile(
+          tilePadding: const EdgeInsets.fromLTRB(16, 4, 12, 4),
+          childrenPadding: const EdgeInsets.fromLTRB(16, 0, 16, 14),
+          title: Row(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Expanded(
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Text(title,
-                        style: const TextStyle(
-                            fontSize: 16,
-                            fontWeight: FontWeight.w600,
-                            color: kTextPrimary)),
+                    Text(f.label,
+                        style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w600, color: kTextPrimary)),
                     const SizedBox(height: 4),
-                    Row(
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                              color: info.color, shape: BoxShape.circle),
-                        ),
-                        const SizedBox(width: 6),
-                        Flexible(
-                          child: Text(info.label,
-                              style: const TextStyle(
-                                  fontSize: 13,
-                                  fontWeight: FontWeight.w500,
-                                  color: kTextSecondary)),
-                        ),
-                      ],
-                    ),
+                    Row(children: [
+                      Container(width: 7, height: 7, decoration: BoxDecoration(color: color, shape: BoxShape.circle)),
+                      const SizedBox(width: 6),
+                      Flexible(
+                        child: Text(_interpretationLabel(f.interpretationState),
+                            style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w500, color: kTextSecondary)),
+                      ),
+                    ]),
                   ],
                 ),
               ),
-              const SizedBox(width: 12),
-              Text(value,
-                  style: const TextStyle(
-                      fontSize: 18,
-                      fontWeight: FontWeight.w700,
-                      color: kTextPrimary,
-                      letterSpacing: -0.4)),
+              if (f.value != null)
+                Padding(
+                  padding: const EdgeInsets.only(left: 8, top: 2),
+                  child: Text('${f.value!.toStringAsFixed(1)}${f.unit.isEmpty ? '' : ' ${f.unit}'}',
+                      style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700, color: kTextPrimary, letterSpacing: -0.3)),
+                ),
             ],
           ),
-          const SizedBox(height: 8),
-          Text(info.tip,
-              style: const TextStyle(
-                  fontSize: 14, color: kTextSecondary, height: 1.4)),
-          const SizedBox(height: 4),
-          Text(ideal,
-              style: const TextStyle(fontSize: 13, color: kTextMuted)),
-        ],
+          children: [
+            Align(
+              alignment: Alignment.centerLeft,
+              child: Text(f.interpretationText,
+                  style: const TextStyle(fontSize: 13.5, color: kTextSecondary, height: 1.4)),
+            ),
+            const SizedBox(height: 10),
+            if (f.formula.isNotEmpty) _technicalRow('Formula', f.formula),
+            if (f.landmarksUsed.isNotEmpty) _technicalRow('Landmarks', f.landmarksUsed.join(', ')),
+            if (f.referenceSource.isNotEmpty) _technicalRow('Reference', f.referenceSource),
+            if (f.limitations.isNotEmpty) _technicalRow('Limitations', f.limitations),
+            _technicalRow('Confidence', f.confidence.name),
+          ],
+        ),
       ),
     );
   }
 
-  // ── Status helpers ────────────────────────────────────────────────────────
-
-  _Info _trunkFast(double v) {
-    if (v < 10) return _Info(kWarn, "Too upright", "Increase forward lean for power");
-    if (v <= 25) return _Info(kSuccess, "Optimal", "Good delivery stride lean");
-    return _Info(kDanger, "Excessive lean", "Reduce lean — lower back stress risk");
-  }
-
-  _Info _trunkSpin(double v) {
-    if (v < 5) return _Info(kWarn, "Upright", "Add body drive for more revolutions");
-    if (v <= 20) return _Info(kSuccess, "Good rotation", "Well-balanced body drive");
-    return _Info(kWarn, "Over-rotated", "Control body tilt through delivery");
-  }
-
-  _Info _armFast(double v) {
-    if (v >= 45) return _Info(kSuccess, "High action", "Excellent arm arc — over the top");
-    if (v >= 15) return _Info(kWarn, "Medium action", "Work on higher arm position");
-    return _Info(kDanger, "Low / Round-arm", "High injury risk — raise the arm");
-  }
-
-  _Info _armSpin(double v) {
-    if (v >= 30) return _Info(kSuccess, "Full arc", "Good arm over the shoulder");
-    if (v >= 10) return _Info(kWarn, "Partial arc", "Extend arm higher for more revs");
-    return _Info(kDanger, "Flat arc", "Improve arm elevation for flight & spin");
-  }
-
-  _Info _kneeFast(double v) {
-    if (v >= 150) return _Info(kSuccess, "Braced", "Strong front leg brace — good power transfer");
-    if (v >= 130) return _Info(kWarn, "Soft knee", "Work on bracing the front leg at delivery");
-    return _Info(kDanger, "Collapsed", "Front knee buckling — high injury risk");
-  }
-
-  _Info _kneeSpin(double v) {
-    if (v >= 140) return _Info(kSuccess, "Good pivot", "Strong hip drive through delivery");
-    if (v >= 110) return _Info(kWarn, "Partial pivot", "Improve pivot follow-through");
-    return _Info(kDanger, "Restricted", "Work on hip flexibility & rotation");
-  }
-
-  _Info _headInfo(double v) {
-    if (v < 5) return _Info(kSuccess, "Neutral", "Good head & cervical alignment");
-    if (v <= 10) return _Info(kWarn, "Slight forward", "Keep chin slightly tucked");
-    return _Info(kDanger, "Forward head", "Focus on neutral cervical alignment");
-  }
-
-  _Info _tiltFast(double v) {
-    if (v >= 10 && v <= 25) return _Info(kSuccess, "Side-on", "Effective side-on delivery action");
-    if (v >= 5) return _Info(kWarn, "Moderate", "More side-on action recommended");
-    return _Info(kWarn, "Front-on", "Mixed/front-on action — review chest position");
-  }
-
-  _Info _tiltSpin(double v) {
-    if (v >= 5 && v <= 15) return _Info(kSuccess, "Optimal", "Good lateral tilt at release");
-    if (v < 5) return _Info(kWarn, "Upright", "More side tilt for better loop & flight");
-    return _Info(kWarn, "Excessive tilt", "Reduce lateral lean slightly");
-  }
-
-  String _arcLabel(double v) {
-    if (v >= 45) return "High";
-    if (v >= 15) return "Medium";
-    return "Low";
-  }
-
-  _OverallInfo _overallFeedback(_BowlingMetrics m) {
-    int issues = 0;
-
-    _countIssues(_Info info) {
-      if (info.color == kDanger) {
-        issues += 2;
-      } else if (info.color == kWarn) {
-        issues += 1;
-      }
-    }
-
-    if (m.type == BowlingType.fast) {
-      _countIssues(_trunkFast(m.trunkLean));
-      _countIssues(_armFast(m.armArc));
-      _countIssues(_kneeFast(m.frontKnee));
-      _countIssues(_headInfo(m.headPosition));
-      _countIssues(_tiltFast(m.bodyTilt));
-    } else {
-      _countIssues(_trunkSpin(m.trunkLean));
-      _countIssues(_armSpin(m.armArc));
-      _countIssues(_kneeSpin(m.frontKnee));
-      _countIssues(_headInfo(m.headPosition));
-      _countIssues(_tiltSpin(m.bodyTilt));
-    }
-
-    if (issues >= 5) return _OverallInfo(kDanger, "Significant issues detected");
-    if (issues >= 3) return _OverallInfo(kWarn, "Needs improvement");
-    if (issues >= 1) return _OverallInfo(kWarn, "Minor adjustments needed");
-    return _OverallInfo(kSuccess, "Good bowling action");
-  }
+  Widget _technicalRow(String label, String value) => Padding(
+        padding: const EdgeInsets.only(top: 8),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(label.toUpperCase(),
+                style: const TextStyle(fontSize: 10.5, fontWeight: FontWeight.w700, color: kTextMuted, letterSpacing: 0.4)),
+            const SizedBox(height: 2),
+            Text(value, style: const TextStyle(fontSize: 12.5, color: kTextSecondary, height: 1.35)),
+          ],
+        ),
+      );
 
   /// The one status row this screen adds for backend sync — same visual
   /// language as Posture/Running's equivalent rows.
