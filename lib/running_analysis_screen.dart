@@ -501,13 +501,10 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     final lAnkle = pose.landmarks[PoseLandmarkType.leftAnkle];
     final rAnkle = pose.landmarks[PoseLandmarkType.rightAnkle];
     final lElbow = pose.landmarks[PoseLandmarkType.leftElbow];
-    final rElbow = pose.landmarks[PoseLandmarkType.rightElbow];
     final lWrist = pose.landmarks[PoseLandmarkType.leftWrist];
-    final rWrist = pose.landmarks[PoseLandmarkType.rightWrist];
     final lEar = pose.landmarks[PoseLandmarkType.leftEar];
     final rEar = pose.landmarks[PoseLandmarkType.rightEar];
     final lHeel = pose.landmarks[PoseLandmarkType.leftHeel];
-    final rHeel = pose.landmarks[PoseLandmarkType.rightHeel];
 
     if (lShoulder == null || rShoulder == null || lHip == null || rHip == null) {
       return;
@@ -572,15 +569,13 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
     }
 
     // Calculate hip drop (vertical asymmetry)
-    if (lHip != null && rHip != null) {
-      final hipDiff = (lHip.y - rHip.y).abs();
-      final bodyHeight = (hipMid.dy - (lShoulder.y + rShoulder.y) / 2).abs() + 1;
-      final hipDropPercent = (hipDiff / bodyHeight) * 100;
-      _hipDrops.add(hipDropPercent);
-    }
+    final hipDiff = (lHip.y - rHip.y).abs();
+    final bodyHeight = (hipMid.dy - (lShoulder.y + rShoulder.y) / 2).abs() + 1;
+    final hipDropPercent = (hipDiff / bodyHeight) * 100;
+    _hipDrops.add(hipDropPercent);
 
     // Calculate arm swing (elbow angle)
-    if (lElbow != null && lShoulder != null && lWrist != null) {
+    if (lElbow != null && lWrist != null) {
       final lElbowAngle =
           _angleBetweenThreePoints(lShoulder, lElbow, lWrist);
       _armSwings.add(lElbowAngle);
@@ -632,21 +627,21 @@ class _RunningAnalysisScreenState extends State<RunningAnalysisScreen> with Widg
       if (mounted) setState(() => _phase = _AnalysisPhase.insufficientMotion);
       return;
     }
-    final trunkLean = (_trunkLeans.isNotEmpty
+    final trunkLean = _trunkLeans.isNotEmpty
         ? _trunkLeans.reduce((a, b) => a + b) / _trunkLeans.length
-        : 0.0) as double;
-    final kneeDrive = (_kneeDrives.isNotEmpty
+        : 0.0;
+    final kneeDrive = _kneeDrives.isNotEmpty
         ? _kneeDrives.reduce((a, b) => a + b) / _kneeDrives.length
-        : 0.0) as double;
-    final hipDrop = (_hipDrops.isNotEmpty
+        : 0.0;
+    final hipDrop = _hipDrops.isNotEmpty
         ? _hipDrops.reduce((a, b) => a + b) / _hipDrops.length
-        : 0.0) as double;
-    final armSwing = (_armSwings.isNotEmpty
+        : 0.0;
+    final armSwing = _armSwings.isNotEmpty
         ? _armSwings.reduce((a, b) => a + b) / _armSwings.length
-        : 0.0) as double;
-    final headPosition = (_headPositions.isNotEmpty
+        : 0.0;
+    final headPosition = _headPositions.isNotEmpty
         ? _headPositions.reduce((a, b) => a + b) / _headPositions.length
-        : 0.0) as double;
+        : 0.0;
 
     final footStrikeMap = <String, int>{};
     for (final strike in _footStrikes) {
