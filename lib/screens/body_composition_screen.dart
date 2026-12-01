@@ -8,6 +8,19 @@ import '../services/local_log_store.dart';
 import '../services/entitlements.dart';
 import '../widgets/feature_gate.dart';
 
+// ─── Formula versioning ─────────────────────────────────────────────────────
+//
+// Identifies which Body Fat % log-formula constants produced a given result
+// (male +30.30 / female -104.912, introduced in commit 447385f). Stamped
+// onto every NEW computed snapshot at save time, then frozen forever —
+// never recomputed from it. Bump this (and only this) the next time the
+// log-formula's constants change, so future results are distinguishable
+// from this version's. Does not need to change for the LBM-breakdown ratio
+// constants (0.065/0.935/0.5829/etc.) since those live in the same
+// `_compute()` and are versioned by the same string — one calculation
+// engine, one version.
+const String kBodyCompFormulaVersion = 'navy-2026-09';
+
 // ─── Data Model ────────────────────────────────────────────────────────────
 
 class _BCA {
@@ -41,6 +54,13 @@ class _BCA {
   final double appendicularToTotal; // ASM / Weight × 100
   final double axialToTotal;        // Axial / Weight × 100
 
+  // Provenance of THIS result. [formulaVersion] is the frozen snapshot's
+  // stamp when one exists — null means this result was recomputed live
+  // (a legacy record saved before snapshotting existed) rather than read
+  // back verbatim, which is what [isLegacyEstimate] flags for the UI.
+  final String? formulaVersion;
+  final bool isLegacyEstimate;
+
   const _BCA({
     required this.isMale,
     required this.weightKg,
@@ -63,9 +83,50 @@ class _BCA {
     required this.ffmi,
     required this.appendicularToTotal,
     required this.axialToTotal,
+    this.formulaVersion,
+    this.isLegacyEstimate = false,
   });
 
   double get heightM => heightCm / 100;
+
+  /// Reconstructs a previously-frozen result verbatim from its stored
+  /// snapshot fields — never recomputes anything, so a later formula change
+  /// can never alter what this returns for the same [e].
+  factory _BCA.fromSnapshot(Map<String, dynamic> e) {
+    double n(String k) => (e[k] as num).toDouble();
+    return _BCA(
+      isMale: e['isMale'] == true,
+      weightKg: n('weight'),
+      heightCm: n('height'),
+      bfPercent: n('bfPercent'),
+      bfKg: n('bfKg'),
+      lbm: n('lbm'),
+      bmc: n('bmc'),
+      lst: n('lst'),
+      tsm: n('tsm'),
+      essentialOrgans: n('essentialOrgans'),
+      skinConnective: n('skinConnective'),
+      nonMuscleFluid: n('nonMuscleFluid'),
+      asm: n('asm'),
+      axial: n('axial'),
+      smmPercent: n('smmPercent'),
+      smi: n('smi'),
+      relativeAsm: n('relativeAsm'),
+      mbr: n('mbr'),
+      ffmi: n('ffmi'),
+      appendicularToTotal: n('appendicularToTotal'),
+      axialToTotal: n('axialToTotal'),
+      formulaVersion: e['formulaVersion'] as String?,
+      isLegacyEstimate: false,
+    );
+  }
+
+  /// True when [e] carries a complete frozen snapshot (every field
+  /// [fromSnapshot] needs) rather than just the raw inputs — the signal
+  /// used to decide whether a history entry can be read back verbatim or
+  /// must fall back to a live, legacy recompute.
+  static bool hasSnapshot(Map<String, dynamic> e) =>
+      e['formulaVersion'] is String && e['bfPercent'] is num && e['ffmi'] is num;
 }
 
 // ─── Grade Helper ──────────────────────────────────────────────────────────
@@ -196,6 +257,11 @@ _BCA? _compute({
   required double neckCm,
   required double abdomenCm,
   double? hipCm,
+  // Set by the caller: [kBodyCompFormulaVersion] for a brand-new save (this
+  // result is about to be frozen), left null for a live legacy recompute
+  // (no stored snapshot exists for this entry) — see _bcaFromEntry.
+  String? formulaVersion,
+  bool isLegacyEstimate = false,
 }) {
   final double ln10 = log(10);
 
@@ -254,6 +320,8 @@ _BCA? _compute({
     ffmi:                 lbm / (heightM * heightM),
     appendicularToTotal:  asm   / weightKg * 100,
     axialToTotal:         axial / weightKg * 100,
+    formulaVersion:       formulaVersion,
+    isLegacyEstimate:     isLegacyEstimate,
   );
 }
 
@@ -330,8 +398,14 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
     }
   }
 
-  // Builds the backend payload from a stored entry (raw inputs) + its computed
-  // analysis (derived metrics).
+  // Builds the backend payload from a stored entry (raw inputs) + its
+  // analysis — [r] is [_bcaFromEntry]'s result, which is the FROZEN
+  // snapshot verbatim for any entry saved since formula versioning shipped
+  // (never recomputed by this call), or a flagged legacy estimate for an
+  // older entry with no snapshot to read back. [r.formulaVersion] is only
+  // ever sent when it's real, verified provenance — never backfilled onto
+  // a legacy estimate, so the server-side record is just as honest about
+  // what it does/doesn't know as the local one.
   Map<String, dynamic> _bcaPayload(Map<String, dynamic> entry, _BCA r) {
     final isMale = entry['isMale'] == true;
     final num? hip = entry['hip'] as num?;
@@ -349,11 +423,21 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
       'smmPercent': r.smmPercent,
       'smi':        r.smi,
       'ffmi':       r.ffmi,
+      if (r.formulaVersion != null) 'formulaVersion': r.formulaVersion,
     };
   }
 
   // Reconstruct a full analysis from a stored measurement entry.
+  /// Reads back this history entry's result. A frozen snapshot (every save
+  /// since formula versioning shipped) is returned verbatim — never
+  /// recomputed, so it can never drift when the formula constants above
+  /// change later. A legacy entry (raw inputs only, saved before
+  /// snapshotting existed) has nothing to read back, so this falls back to
+  /// computing it live with the CURRENT formula and flags the result
+  /// [_BCA.isLegacyEstimate] so the UI can label it honestly rather than
+  /// present a recalculated number as if it were the original.
   _BCA? _bcaFromEntry(Map<String, dynamic> e) {
+    if (_BCA.hasSnapshot(e)) return _BCA.fromSnapshot(e);
     final isMale = e['isMale'] == true;
     return _compute(
       isMale:    isMale,
@@ -362,6 +446,7 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
       neckCm:    (e['neck']    as num).toDouble(),
       abdomenCm: (e['abdomen'] as num).toDouble(),
       hipCm:     isMale ? null : (e['hip'] as num?)?.toDouble(),
+      isLegacyEstimate: true,
     );
   }
 
@@ -409,6 +494,7 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
       neckCm:    neck,
       abdomenCm: abdomen,
       hipCm:     _isMale ? null : hip,
+      formulaVersion: kBodyCompFormulaVersion,
     );
 
     if (result == null) {
@@ -432,6 +518,29 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
       'neck':    neck,
       'abdomen': abdomen,
       if (!_isMale) 'hip': hip,
+      // Frozen computed snapshot — every field _BCA.fromSnapshot needs, so
+      // this exact result is what history/trends/sync read back forever,
+      // regardless of any later change to the formula constants above.
+      'bfPercent': result.bfPercent,
+      'bfKg': result.bfKg,
+      'lbm': result.lbm,
+      'bmc': result.bmc,
+      'lst': result.lst,
+      'tsm': result.tsm,
+      'essentialOrgans': result.essentialOrgans,
+      'skinConnective': result.skinConnective,
+      'nonMuscleFluid': result.nonMuscleFluid,
+      'asm': result.asm,
+      'axial': result.axial,
+      'smmPercent': result.smmPercent,
+      'smi': result.smi,
+      'relativeAsm': result.relativeAsm,
+      'mbr': result.mbr,
+      'ffmi': result.ffmi,
+      'appendicularToTotal': result.appendicularToTotal,
+      'axialToTotal': result.axialToTotal,
+      'formulaVersion': kBodyCompFormulaVersion,
+      'calculatedAt': now.toIso8601String(),
     };
     await LocalLogStore.addBcaEntry(entry);
 
@@ -755,6 +864,17 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
                   style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, letterSpacing: 0.6, color: kTextSecondary)),
             ),
           ]),
+          if (r.isLegacyEstimate) ...[
+            const SizedBox(height: 8),
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+              decoration: BoxDecoration(color: kCardAlt, borderRadius: BorderRadius.circular(8)),
+              child: const Text(
+                'Legacy / Formula version unknown — recalculated estimate',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.w600, color: kTextSecondary),
+              ),
+            ),
+          ],
           const SizedBox(height: 8),
           Row(
             crossAxisAlignment: CrossAxisAlignment.baseline,

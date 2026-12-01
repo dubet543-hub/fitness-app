@@ -27,6 +27,14 @@ const bodyCompositionSchema = new mongoose.Schema({
   smi:        { type: Number }, // skeletal muscle index
   ffmi:       { type: Number }, // fat-free mass index
 
+  // Which formula version produced this snapshot (lib/screens/
+  // body_composition_screen.dart's kBodyCompFormulaVersion at save time).
+  // Absent on any record synced before formula versioning shipped, or on a
+  // legacy local entry that only had a live recompute (never verified
+  // provenance) to sync — never backfilled either way, since the whole
+  // point is not to claim a version this record didn't actually come from.
+  formulaVersion: { type: String },
+
   createdAt:  { type: Date, default: Date.now },
 });
 
