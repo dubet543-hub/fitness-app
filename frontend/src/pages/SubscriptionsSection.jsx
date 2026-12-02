@@ -323,7 +323,16 @@ function AthleteAccess({ athlete, detail, plans, featureNames, act, busy }) {
             <tbody>
               {Object.entries(featureNames).map(([key, label]) => {
                 const mode = overrides[key] || 'plan';
-                const on = mode === 'grant' || (mode === 'plan' && planFeatures.includes(key));
+                // 'plan' mode (no pending local change) must reflect the REAL
+                // computed entitlement (ent.features — already factors in
+                // trial/complimentary/active-plan + any already-saved
+                // overrides), not just whether this feature happens to be in
+                // the assigned PAID plan. A trial athlete has no plan yet but
+                // is still granted every feature; showing "Off" for all of
+                // them here contradicted the "Unlocked features" count above
+                // and could mislead an admin into "fixing" something that
+                // was never broken.
+                const on = mode === 'grant' || (mode === 'plan' && ent.features.includes(key));
                 return (
                   <tr key={key}>
                     <td className="text-tp">{label}</td>
