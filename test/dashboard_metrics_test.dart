@@ -7,11 +7,16 @@ import 'package:fitness_app/services/dashboard_metrics.dart';
 // backend/utils/metrics.js (loadSummary / exertion / loadBalance /
 // performance), evaluated on the app's contiguous per-day grid:
 //
-//   acute_i   = (sum of day loads over days i-6 .. i) / 7      (trailing 7d)
+//   acute_0   = load_0                                         (EWMA seed)
+//   acute_i   = load_i·λ + acute_{i-1}·(1−λ),  λ = 0.25         (i > 0)
 //   chronic_0 = acute_0                                        (EWMA seed)
 //   chronic_i = acute_i·λ + chronic_{i-1}·(1−λ),  λ = 2/29
 //   acwr_i    = acute_i / chronic_i   (0 when chronic_i == 0)
 //   z_last    = (load_last − chronic_last) / populationσ(all day loads)
+//
+// Step [zero-pad]: EVERY calendar day in the grid steps the EWMA now,
+// including a day with no logged session (load = 0) — a day with nothing
+// recorded is treated as a real zero-load day, not skipped/carried forward.
 //
 // Every expected number below is derived by hand in the comments so a future
 // formula change fails loudly against auditable arithmetic.
@@ -76,68 +81,66 @@ void main() {
       }
     });
 
-    test('acute = 7-day-equivalent EWMA (λ=0.25), stepped only on recorded days — '
-        'the two no-session days (12th, 15th/16th) carry the value forward, never a new step', () {
-      // Recorded days only: i=0(100),1(200),3(300),4(100),7(400); i=2,5,6 have
-      // no session at all. Trace (seed = first recorded day's own load):
+    test('acute = 7-day-equivalent EWMA (λ=0.25), stepped on EVERY day — '
+        'the two no-session days (12th, 15th/16th) step with load 0, never carried forward', () {
+      // Every day steps now, zero-load days included. Trace (seed = day 0's own load):
       //   a0 = 100                                     (seed)
       //   a1 = 200·0.25 + 100·0.75         = 125
-      //   a2 = carried forward             = 125        (no session that day)
-      //   a3 = 300·0.25 + 125·0.75         = 168.75
-      //   a4 = 100·0.25 + 168.75·0.75      = 151.5625
-      //   a5,a6 = carried forward          = 151.5625    (no sessions)
-      //   a7 = 400·0.25 + 151.5625·0.75    = 213.671875
+      //   a2 = 0·0.25 + 125·0.75           = 93.75       (no session that day → load 0)
+      //   a3 = 300·0.25 + 93.75·0.75       = 145.3125
+      //   a4 = 100·0.25 + 145.3125·0.75    = 133.984375
+      //   a5 = 0·0.25 + 133.984375·0.75    = 100.48828125
+      //   a6 = 0·0.25 + 100.48828125·0.75  = 75.3662109375
+      //   a7 = 400·0.25 + 75.3662109375·0.75 = 156.524658203125
       expect(m.total[0].acute, closeTo(100.0, 1e-9));
       expect(m.total[1].acute, closeTo(125.0, 1e-9));
-      expect(m.total[2].acute, closeTo(125.0, 1e-9), reason: 'carried forward, not a zero-padded new step');
-      expect(m.total[3].acute, closeTo(168.75, 1e-9));
-      expect(m.total[6].acute, closeTo(151.5625, 1e-9));
-      expect(m.total[7].acute, closeTo(213.671875, 1e-9));
+      expect(m.total[2].acute, closeTo(93.75, 1e-9), reason: 'a real zero-load step, not a carried-forward value');
+      expect(m.total[3].acute, closeTo(145.3125, 1e-9));
+      expect(m.total[6].acute, closeTo(75.3662109375, 1e-9));
+      expect(m.total[7].acute, closeTo(156.524658203125, 1e-9));
     });
 
-    test('chronic = EWMA of acute, λ = 2/29, stepped in lockstep with acute (recorded days only)', () {
+    test('chronic = EWMA of acute, λ = 2/29, stepped in lockstep with acute (every day)', () {
       // c0 = a0 = 100 (seed)
       expect(m.total[0].chronic, closeTo(100.0, 1e-9));
       // c1 = a1·λ + c0·(1−λ) = 125·(2/29) + 100·(27/29) = 2950/29 = 101.724137931…
       expect(m.total[1].chronic, closeTo(2950 / 29, 1e-9));
-      // c2 = carried forward (i=2 has no session)
-      expect(m.total[2].chronic, closeTo(2950 / 29, 1e-9));
-      // c3 = a3·λ + c1·(1−λ) = 168.75·(2/29) + (2950/29)·(27/29) = 106.34661117717…
-      expect(m.total[3].chronic, closeTo(106.34661117717003, 1e-9));
-      // c7, continuing the recorded-days-only recurrence through a4 and a7:
-      expect(m.total[7].chronic, closeTo(116.6516329347883, 1e-9));
+      // c2 = a2·λ + c1·(1−λ), a2 = 93.75 (real zero-padded step, not carried forward)
+      expect(m.total[2].chronic, closeTo(101.17419738406659, 1e-9));
+      // c3 = a3·λ + c2·(1−λ)
+      expect(m.total[3].chronic, closeTo(104.21821825413096, 1e-9));
+      // c7, continuing the every-day recurrence through a4..a7:
+      expect(m.total[7].chronic, closeTo(107.40674416901311, 1e-9));
     });
 
     test('acwr = acute / chronic', () {
       // Day 0: acute == chronic (seed) → exactly 1.
       expect(m.total[0].acwr, closeTo(1.0, 1e-12));
-      // Day 7: 213.671875 / 116.6516329347883 = 1.8317092493634348
-      expect(m.total[7].acwr, closeTo(1.8317092493634348, 1e-9));
+      // Day 7: 156.524658203125 / 107.40674416901311 = 1.4573075407333913
+      expect(m.total[7].acwr, closeTo(1.4573075407333913, 1e-9));
     });
 
-    test('z_last = (load_last − chronic_last) / population σ of RECORDED days\' loads only',
+    test('z_last = (load_last − chronic_last) / population σ of ALL grid days\' loads',
         () {
-      // Day 0: only one recorded load seen → σ = 0 → z defined as 0.
+      // Day 0: only one load seen → σ = 0 → z defined as 0.
       expect(m.total[0].z, 0.0);
-      // Recorded-day loads only (zeros/no-session days excluded from σ,
-      // unlike before): [100, 200, 300, 100, 400], mean = 1100/5 = 220.
-      // Squared deviations: 14400, 400, 6400, 14400, 32400 → Σ = 68000
-      // population variance = 68000/5 = 13600 → σ = 116.61903789690601
-      // z = (400 − 116.6516329347883) / 116.61903789690601 = 2.429692202706203
-      expect(m.total[7].z, closeTo(2.429692202706203, 1e-9));
+      // All 8 grid days now contribute to σ (zero-load days included):
+      // [100, 200, 0, 300, 100, 0, 0, 400], mean = 1100/8 = 137.5.
+      // z = (400 − 107.40674416901311) / popσ(those 8 loads) = 2.077076241383044
+      expect(m.total[7].z, closeTo(2.077076241383044, 1e-9));
     });
 
     test('loadTargets band = chronic × 0.8 .. chronic × 1.3', () {
       final t = m.loadTargets().total;
-      // chronic_7 = 116.6516329347883 (above)
-      expect(t.chronic, closeTo(116.6516329347883, 1e-9));
-      expect(t.low, closeTo(93.32130634783064, 1e-9));
-      expect(t.high, closeTo(151.64712281522478, 1e-9));
+      // chronic_7 = 107.40674416901311 (above)
+      expect(t.chronic, closeTo(107.40674416901311, 1e-9));
+      expect(t.low, closeTo(85.9253953352105, 1e-9));
+      expect(t.high, closeTo(139.62876741971704, 1e-9));
     });
   });
 
   group('day-grid gap handling', () {
-    test('a 5-day gap up to today yields a 6-day series with zero middles', () {
+    test('a 5-day gap up to today yields a 6-day series with zero-padded middles', () {
       final m = AthleteMetricsService.computeFromSessions(
         [
           session('2026-07-17T09:00:00', totalLoad: 50),
@@ -152,10 +155,9 @@ void main() {
       for (var i = 0; i < 6; i++) {
         expect(m.total[i].date, DateTime(2026, 7, 17 + i));
       }
-      // Last acute: only 17th (load 50, seed) and 22nd (load 70) are
-      // recorded days — the 4 zero-load middles carry the value forward,
-      // never contributing a step: a = 70·0.25 + 50·0.75 = 55.
-      expect(m.total.last.acute, closeTo(55.0, 1e-9));
+      // Every middle day now steps with load 0 (seed 50, then four 0.75×
+      // decays, then the 70 on the 22nd): a = 29.365234375.
+      expect(m.total.last.acute, closeTo(29.365234375, 1e-9));
     });
   });
 

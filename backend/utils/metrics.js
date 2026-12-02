@@ -59,28 +59,17 @@ function dayOrdinal(dt) {
  * ACWR / load summary from a session history (each with `date` and `totalLoad`,
  * any order).
  *
- * Acute Load — rewritten to match the reference Google Sheets formula
- * exactly (see the spec for this change): a 7-day-equivalent EWMA
- * (lambda = 2/(7+1) = 0.25) stepped ONLY across calendar days that actually
- * have a recorded session, grouped and summed per day, sorted
- * chronologically — never zero-padded for a day with no session. The
- * first recorded day seeds the EWMA with its own load, matching the
- * sheet's REDUCE(... idx=1, curr_load ...) base case.
- *
- * Chronic Load's own formula/lambda (2/29) is UNCHANGED, but it now steps
- * in lockstep with acute — also only on recorded days — since there is no
- * longer an acute value defined for a non-recorded day to feed it; this is
- * the one change "required for consistency" Phase 6 anticipates, not a
- * redefinition of chronic's own math.
- *
- * Still bucketed onto a contiguous per-CALENDAR-DAY grid for the RETURNED
- * per-day display series (so every existing chart keeps one point per day,
- * zero regression there) — acute/chronic/ACWR simply CARRY FORWARD the
- * last computed value on a non-recorded day, rather than running a new,
- * spec-violating EWMA step with a phantom zero. `load` for a non-recorded
- * day is still its real (zero) value — that's a different, legitimate
- * concept ("what was logged that day") from "the current acute workload
- * level", which conventionally persists between sessions.
+ * Acute Load — a 7-day-equivalent EWMA (lambda = 2/(7+1) = 0.25), Chronic
+ * Load a 29-day-equivalent EWMA (lambda = 2/29), both stepped across EVERY
+ * calendar day from the first session day to today inclusive — a day with
+ * no logged session steps the EWMA with load = 0, exactly like a real
+ * zero-load day, rather than being skipped. This is a deliberate choice
+ * (explicitly requested, reversing this function's earlier "never
+ * zero-pad a missing day" behavior): a rest day, missed session, or
+ * wellness-only check-in now pulls both acute and chronic load down in
+ * real time, so returning from any gap shows as a spike against a
+ * correctly-lowered chronic baseline instead of against a frozen
+ * pre-gap one.
  *
  * (Grid/grouping days are keyed in UTC; the app keys in device-local time,
  * so results agree up to the athlete/server timezone offset at a day
@@ -95,47 +84,41 @@ function loadSummary(sessions, now = new Date()) {
              targetLow: 0, targetHigh: 0, totalSessions: 0 };
   }
 
-  // Contiguous day grid: first session day → today (inclusive) — for the
-  // display series only; the EWMA math below walks recorded days alone.
+  // Contiguous day grid: first session day → today (inclusive) — every day
+  // in it now gets an EWMA step, below.
   const firstOrd = Math.min(...sessions.map(s => dayOrdinal(s.date)));
   const lastOrd  = Math.max(firstOrd, dayOrdinal(now));
   const dayCount = lastOrd - firstOrd + 1;
 
   const loads = new Array(dayCount).fill(0);
-  const recorded = new Array(dayCount).fill(false);
   for (const s of sessions) {
     const i = dayOrdinal(s.date) - firstOrd;
     if (i >= 0 && i < dayCount) {
       loads[i] += s.totalLoad || 0;
-      recorded[i] = true;
     }
   }
 
-  const acuteLambda = 2 / (7 + 1); // 0.25 — matches the sheet's `lambda`
-  const chronicLambda = 2 / 29;    // unchanged
+  const acuteLambda = 2 / (7 + 1); // 0.25
+  const chronicLambda = 2 / 29;
   let acute = 0, chronic = 0;
-  let seeded = false;
   let acuteLoad = 0, chronicLoad = 0, acwr = 0, sigma = 0, zScore = 0;
-  let sum = 0, sumSq = 0, n = 0; // running population variance over RECORDED days' loads only
+  let sum = 0, sumSq = 0, n = 0; // running population variance over EVERY grid day's load
 
   for (let i = 0; i < dayCount; i++) {
     const load = loads[i];
 
-    if (recorded[i]) {
-      acute = seeded ? (load * acuteLambda + acute * (1 - acuteLambda)) : load;
-      seeded = true;
-      chronic = n === 0 ? acute : acute * chronicLambda + chronic * (1 - chronicLambda);
+    // Step [zero-pad] — every day steps the EWMA now, including load = 0
+    // days; day 0 (the first session's day) still seeds both series with
+    // its own load, same base case as before.
+    acute   = i === 0 ? load : (load * acuteLambda + acute * (1 - acuteLambda));
+    chronic = i === 0 ? acute : (acute * chronicLambda + chronic * (1 - chronicLambda));
 
-      sum += load;
-      sumSq += load * load;
-      n++;
-    }
-    // else: a day with no recorded session — acute/chronic carry forward
-    // unchanged (no new EWMA step), exactly as a "missing day must not
-    // automatically contribute a zero" requires.
+    sum += load;
+    sumSq += load * load;
+    n++;
 
-    const mean = n === 0 ? 0 : sum / n;
-    const variance = n === 0 ? 0 : Math.max(0, sumSq / n - mean * mean);
+    const mean = sum / n;
+    const variance = Math.max(0, sumSq / n - mean * mean);
     sigma = Math.sqrt(variance);
 
     acuteLoad   = acute;

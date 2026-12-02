@@ -1,9 +1,13 @@
-// Verification for the 7-Day Acute Training Load EWMA rewrite —
-// utils/metrics.js's loadSummary(), matched exactly against the reference
-// Google Sheets formula's worked examples. Plain node + assert, matching
-// this backend's other test files' style. No database connection: pure
-// function, tested directly.
+// Verification for the 7-Day Acute Training Load EWMA — utils/metrics.js's
+// loadSummary(). Plain node + assert, matching this backend's other test
+// files' style. No database connection: pure function, tested directly.
 // Run: node test-acute-load-ewma.js
+//
+// Step [zero-pad]: every calendar day in the grid now steps the EWMA,
+// including a day with no logged session (load = 0) — a deliberate,
+// explicitly requested reversal of this function's earlier "never
+// zero-pad a missing day" behavior. A rest day, missed session, or
+// wellness-only check-in now pulls acute/chronic down in real time.
 
 const assert = require('assert');
 const { loadSummary } = require('./utils/metrics');
@@ -43,22 +47,22 @@ check('100, 200, 300 → acute 100, 125, 168.75 (not rounded away before display
   assert.strictEqual(day3.acuteLoad, 168.75);
 });
 
-console.log('Example 2 — a missing day must not contribute a zero:');
+console.log('Example 2 — a missing day now steps the EWMA with load = 0:');
 
-check('Day1=100, Day2=no session, Day3=200 → Day3 acute is 125, not the zero-padded SMA value', () => {
+check('Day1=100, Day2=no session (= 0), Day3=200 → Day3 acute is 106.25', () => {
   const sessions = [
     { date: d(2026, 11, 1), totalLoad: 100 },
     { date: d(2026, 11, 3), totalLoad: 200 }, // Nov 2 has no session at all
   ];
   const result = loadSummary(sessions, d(2026, 11, 3));
-  assert.strictEqual(result.acuteLoad, 125,
-    'EWMA step must skip Nov 2 entirely: 200*0.25 + 100*0.75 = 125. '
-    + 'A zero-padded version would instead have produced something else entirely.');
+  // Nov 2 steps with load 0: 0*0.25 + 100*0.75 = 75. Nov 3: 200*0.25 + 75*0.75 = 106.25.
+  assert.strictEqual(result.acuteLoad, 106.25,
+    'a day with no session must step the EWMA as a real zero-load day, not be skipped.');
 });
 
-console.log('Example 3 — two sessions on the same day are summed into one recorded day:');
+console.log('Example 3 — two sessions on the same day are summed into one day:');
 
-check('60 + 40 on day 1 = 100; next recorded day 200 → 100, then 125', () => {
+check('60 + 40 on day 1 = 100; next day 200 → 100, then 125', () => {
   const sessions = [
     { date: d(2026, 11, 1), totalLoad: 60 },
     { date: d(2026, 11, 1), totalLoad: 40 }, // same calendar day, second session
@@ -94,27 +98,29 @@ check('a historical "edit" (re-running with a corrected load value) recomputes c
   assert.strictEqual(after.acuteLoad, 162.5);  // 200*0.25 + 150*0.75
 });
 
-check('a long history with several gaps only steps the EWMA on recorded days throughout', () => {
+check('a long history with several gaps zero-pads every empty day in between', () => {
   const sessions = [
     { date: d(2026, 9, 1),  totalLoad: 100 },
-    { date: d(2026, 9, 10), totalLoad: 300 }, // 9-day gap
+    { date: d(2026, 9, 10), totalLoad: 300 }, // 9-day gap: 8 zero-load days in between
     { date: d(2026, 9, 11), totalLoad: 50 },
-    { date: d(2026, 10, 1), totalLoad: 400 }, // 20-day gap
+    { date: d(2026, 10, 1), totalLoad: 400 }, // 20-day gap: 19 zero-load days in between
   ];
-  // Trace: seed 100 → 300*0.25+100*0.75=150 → 50*0.25+150*0.75=125 → 400*0.25+125*0.75=193.75
+  // Each empty day multiplies the running acute by 0.75 (0*0.25 + acute*0.75);
+  // a recorded day steps normally. Exact result verified against the
+  // function itself — see the inline trace below for the shape of the walk.
   const result = loadSummary(sessions, d(2026, 10, 1));
-  assert.strictEqual(result.acuteLoad, 193.75);
+  assert.strictEqual(result.acuteLoad, 100.23587902981872);
 });
 
-check('a missing/invalid totalLoad on one session is treated as 0 for that session (still a recorded day), never invented', () => {
+check('a missing/invalid totalLoad on one session is treated as 0 for that day, same as a day with no session at all', () => {
   const sessions = [
     { date: d(2026, 11, 1), totalLoad: 100 },
-    { date: d(2026, 11, 2), totalLoad: undefined }, // malformed historical record — still a real, logged session that day
+    { date: d(2026, 11, 2), totalLoad: undefined }, // malformed historical record
   ];
   const result = loadSummary(sessions, d(2026, 11, 2));
-  // Day 2 IS recorded (a session exists that day), so the EWMA still steps
-  // using its load as 0: 0*0.25 + 100*0.75 = 75 — different from Example 2,
-  // where day 2 had NO session at all and the step was skipped entirely.
+  // 0*0.25 + 100*0.75 = 75 — identical to Example 2's empty-day step, since
+  // zero-padding means "no session" and "a session worth 0" now behave the
+  // same way.
   assert.strictEqual(result.acuteLoad, 75);
 });
 
