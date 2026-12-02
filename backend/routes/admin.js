@@ -14,6 +14,16 @@ router.use(authenticate, requireAdmin);
 const adminSubscriptions = require('./adminSubscriptions');
 router.use(adminSubscriptions);
 
+// Read-only Motion Lab (Posture/Running/Bowling) assessment history —
+// GET /api/admin/athletes/:id/motion-lab. Never writes/deletes assessment
+// data; see routes/adminMotionLab.js.
+router.use(require('./adminMotionLab'));
+
+// Read-only Calorie Calculator + Preparation Calendar history — GET
+// /api/admin/athletes/:id/calorie-calculator and .../preparation-calendar.
+// Never writes/deletes this data; see routes/adminAssessments.js.
+router.use(require('./adminAssessments'));
+
 // Motion Lab pilot allowlist management (Step 19C.11) — always available
 // to an admin; see routes/motionLabPilot.js for why editing this list is
 // safe regardless of the feature flags below.

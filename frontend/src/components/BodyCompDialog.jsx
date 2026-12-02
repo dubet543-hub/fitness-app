@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { api } from '../api';
-import { computeBCA } from '../utils/bodyComposition';
+import { computeBCA, BODY_COMP_FORMULA_VERSION } from '../utils/bodyComposition';
 import { Avatar, Button, Field, Icon, Segmented, useToast } from './ui';
 
 const SEX_OPTIONS = [{ value: 'male', label: 'Male' }, { value: 'female', label: 'Female' }];
@@ -68,6 +68,7 @@ export default function BodyCompDialog({ athlete, initial, onClose, onSaved }) {
         neckCm: preview.neckCm, abdomenCm: preview.abdomenCm, hipCm: isMale ? undefined : preview.hipCm,
         bfPercent: preview.bfPercent, bfKg: preview.bfKg, lbm: preview.lbm,
         smmPercent: preview.smmPercent, smi: preview.smi, ffmi: preview.ffmi,
+        formulaVersion: BODY_COMP_FORMULA_VERSION,
       };
       if (initial?._id) {
         await api.put(`/admin/athletes/${athlete._id}/body-composition/${initial._id}`, payload);

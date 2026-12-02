@@ -1,6 +1,24 @@
 import React, { useEffect, useRef } from 'react';
 import { fmtDate, fmtNum } from '../utils/fmt';
 
+// RPE color convention — mirrors the mobile app's actual thresholds exactly
+// (lib/training_load_screen.dart's _RpeSlider._color, NOT the nominal 1-3/
+// 4-7/8-10 split written in the parity spec, which doesn't match what the
+// app actually does: mobile groups 4-8 together as "moderate/hard" and only
+// 9-10 reads as the danger color). Display-only — never alters the stored
+// RPE value itself.
+function rpeColor(v) {
+  if (v == null) return undefined;
+  if (v <= 3) return '#00CF74'; // kSuccess
+  if (v <= 8) return '#F59E0B'; // kWarn
+  return '#EF4444';             // kDanger
+}
+
+function RpeValue({ value }) {
+  if (value == null) return null;
+  return <span style={{ color: rpeColor(value), fontWeight: 600 }}>{value}</span>;
+}
+
 const MOTIVATION_LABELS = {
   very_low:  'Very Low — Hard to even start',
   low:       'Low — Going through the motions',
@@ -122,7 +140,7 @@ export default function SessionModal({ session: s, onClose }) {
           <div className="text-xs text-ts uppercase tracking-wide mb-2">Primary Training</div>
           <div className="space-y-1 text-sm">
             {s.primaryTypes?.length   && <div><span className="text-ts">Types: </span>{s.primaryTypes.join(', ')}</div>}
-            {s.primaryRpe != null     && <div><span className="text-ts">RPE: </span>{s.primaryRpe}</div>}
+            {s.primaryRpe != null     && <div><span className="text-ts">RPE: </span><RpeValue value={s.primaryRpe} /></div>}
             {s.primaryDuration != null && <div><span className="text-ts">Duration: </span>{s.primaryDuration} min</div>}
             {s.primaryLoad != null    && <div><span className="text-ts">Load: </span>{s.primaryLoad} AU</div>}
           </div>
@@ -134,7 +152,7 @@ export default function SessionModal({ session: s, onClose }) {
             <div className="text-xs text-ts uppercase tracking-wide mb-2">Secondary Training</div>
             <div className="space-y-1 text-sm">
               {s.secondaryTypes?.length > 0 && <div><span className="text-ts">Types: </span>{s.secondaryTypes.join(', ')}</div>}
-              {s.secondaryRpe != null && <div><span className="text-ts">RPE: </span>{s.secondaryRpe}</div>}
+              {s.secondaryRpe != null && <div><span className="text-ts">RPE: </span><RpeValue value={s.secondaryRpe} /></div>}
               {s.secondaryDuration != null && <div><span className="text-ts">Duration: </span>{s.secondaryDuration} min</div>}
               {s.secondaryLoad != null && <div><span className="text-ts">Load: </span>{s.secondaryLoad} AU</div>}
             </div>
@@ -147,10 +165,10 @@ export default function SessionModal({ session: s, onClose }) {
             <div className="text-xs text-ts uppercase tracking-wide mb-2">Skill / Supplemental</div>
             <div className="space-y-1 text-sm">
               {s.skillTypes?.length > 0 && <div><span className="text-ts">Types: </span>{s.skillTypes.join(', ')}</div>}
-              {s.skillRpe != null      && <div><span className="text-ts">RPE: </span>{s.skillRpe}</div>}
+              {s.skillRpe != null      && <div><span className="text-ts">RPE: </span><RpeValue value={s.skillRpe} /></div>}
               {s.skillDuration != null && <div><span className="text-ts">Duration: </span>{s.skillDuration} min</div>}
               {s.skillSubTypes?.length > 0 && <div><span className="text-ts">Subordinate Types: </span>{s.skillSubTypes.join(', ')}</div>}
-              {s.skillSubRpe != null && <div><span className="text-ts">Subordinate RPE: </span>{s.skillSubRpe}</div>}
+              {s.skillSubRpe != null && <div><span className="text-ts">Subordinate RPE: </span><RpeValue value={s.skillSubRpe} /></div>}
               {s.skillSubDuration != null && <div><span className="text-ts">Subordinate Duration: </span>{s.skillSubDuration} min</div>}
             </div>
           </div>

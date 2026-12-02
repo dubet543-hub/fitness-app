@@ -18,10 +18,11 @@ import BodyCompDialog from '../components/BodyCompDialog';
 import ResetPasswordDialog from '../components/ResetPasswordDialog';
 import { dayKey } from '../utils/acwr';
 import { fmtDate, fmtNum } from '../utils/fmt';
+import Badge from '../components/Badge';
 import { SERIES, STATUS, loadRamp, themeName, setChartTheme, shortDate, chartOptions, lineDataset, barDataset } from '../utils/adminCharts';
 import SubscriptionsSection from './SubscriptionsSection';
 import {
-  computeBCA, interpret,
+  readResult, interpret,
   gradeBF, gradeFFMI, gradeSMM, gradeSMI, gradeRelASM, gradeMBR, gradeAppendicular, gradeAxial,
 } from '../utils/bodyComposition';
 
@@ -845,7 +846,10 @@ function CricketProfileCard({ athlete }) {
   ];
   return (
     <Card title="Cricket Profile"
-          subtitle={`Registered ${fmtDate(athlete.createdAt)}${p.updatedAt ? ` · Profile updated ${fmtDate(p.updatedAt)}` : ''}`}>
+          subtitle={`Registered ${fmtDate(athlete.createdAt)}${p.updatedAt ? ` · Profile updated ${fmtDate(p.updatedAt)}` : ''}`}
+          actions={<Badge color={athlete.profileComplete ? 'green' : 'yellow'}>
+            {athlete.profileComplete ? 'Onboarding complete' : 'Onboarding incomplete'}
+          </Badge>}>
       <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
         {rows.map(([l, v]) => (
           <div key={l} className="card-inset rounded-xl px-3 py-2.5 min-w-0">
@@ -890,7 +894,6 @@ function AthleteDetail({ athlete, onBack, onSession, onAnalytics, initialDay, on
     catch (e) { setError(errMsg(e, 'sessions')); setSessions([]); }
   }
   useEffect(() => { load(); }, [athlete._id]);
-
 
   const log = useMemo(
     () => (sessions || []).filter(s => inRange(s.date, from, to)
@@ -1253,19 +1256,29 @@ function AnalyticsSection({ athletes, athleteId, onSelect, onSession, onReport }
   const athlete = athletes.find(a => a._id === athleteId) || null;
   const [sessions, setSessions] = useState(null);
   const [body, setBody] = useState(undefined);
+  const [motionLab, setMotionLab] = useState(undefined);
+  const [calories, setCalories] = useState(undefined);
+  const [prep, setPrep] = useState(undefined);
   const [error, setError] = useState('');
   const [editingBody, setEditingBody] = useState(false);
   const toast = useToast();
 
   async function load() {
     if (!athleteId) return;
-    setError(''); setSessions(null); setBody(undefined);
-    const [s, b] = await Promise.allSettled([
+    setError(''); setSessions(null); setBody(undefined); setMotionLab(undefined);
+    setCalories(undefined); setPrep(undefined);
+    const [s, b, m, c, p] = await Promise.allSettled([
       api.get(`/admin/athletes/${athleteId}/sessions?limit=${HISTORY_LIMIT}`),
       api.get(`/admin/athletes/${athleteId}/body-composition`),
+      api.get(`/admin/athletes/${athleteId}/motion-lab?limit=200`),
+      api.get(`/admin/athletes/${athleteId}/calorie-calculator?limit=${HISTORY_LIMIT}`),
+      api.get(`/admin/athletes/${athleteId}/preparation-calendar?limit=${HISTORY_LIMIT}`),
     ]);
     setSessions(s.status === 'fulfilled' ? s.value : []);
     setBody(b.status === 'fulfilled' ? b.value : null);
+    setMotionLab(m.status === 'fulfilled' ? m.value : null);
+    setCalories(c.status === 'fulfilled' ? c.value : null);
+    setPrep(p.status === 'fulfilled' ? p.value : null);
     if (s.status === 'rejected') setError(errMsg(s.reason, 'sessions'));
   }
   useEffect(() => { load(); }, [athleteId]);
@@ -1327,7 +1340,7 @@ function AnalyticsSection({ athletes, athleteId, onSelect, onSession, onReport }
         <>
           <ErrorBanner message={error} onRetry={load} />
           <nav aria-label="On this page" className="sticky top-0 md:top-0 z-20 -mx-4 sm:-mx-10 px-4 sm:px-10 py-2 bg-bg/90 backdrop-blur border-b border-bdr flex gap-1 overflow-x-auto">
-            {[['an-body', 'Body composition'], ['an-workload', 'Workload'], ['an-trends', 'Readiness & training mix']].map(([id, l]) => (
+            {[['an-body', 'Body composition'], ['an-motion-lab', 'Motion Lab'], ['an-calories', 'Calorie Calculator'], ['an-prep', 'Preparation Calendar'], ['an-workload', 'Workload'], ['an-trends', 'Readiness & training mix']].map(([id, l]) => (
               <a key={id} href={`#${id}`} onClick={e => { e.preventDefault(); document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' }); }}
                  className="px-3 min-h-[40px] inline-flex items-center rounded-md text-sm text-ts hover:text-tp hover:bg-card whitespace-nowrap">{l}</a>
             ))}
@@ -1336,6 +1349,15 @@ function AnalyticsSection({ athletes, athleteId, onSelect, onSession, onReport }
             {body === undefined ? <Skeleton className="h-72 w-full" /> : (
               <BodyCompositionCard data={body} onEdit={() => setEditingBody(true)} onDelete={deleteBodyReading} />
             )}
+          </div>
+          <div id="an-motion-lab" className="scroll-mt-20">
+            <MotionLabCard assessments={motionLab} />
+          </div>
+          <div id="an-calories" className="scroll-mt-20">
+            <CalorieHistoryCard history={calories} />
+          </div>
+          <div id="an-prep" className="scroll-mt-20">
+            <PrepCalendarHistoryCard history={prep} />
           </div>
           {!sessions ? <Skeleton className="h-96 w-full" /> : (
             <>
@@ -1662,6 +1684,80 @@ function CreateAthlete({ onCreated }) {
   );
 }
 
+// ── Calorie Calculator history — read-only mirror of the mobile app's ──────
+// saved, server-computed (Mifflin-St Jeor) snapshots. bmr/calorieRequirement
+// are frozen at save time on the backend and never recomputed here.
+function CalorieHistoryCard({ history }) {
+  if (history === undefined) return <Skeleton className="h-32 w-full" />;
+  return (
+    <Card title="Calorie Calculator" subtitle="Saved calculations · BMR and daily requirement are frozen at save time">
+      {history === null ? (
+        <EmptyState icon="chart" title="Couldn't load Calorie Calculator history" hint="Try reloading this athlete." />
+      ) : history.length === 0 ? (
+        <EmptyState icon="chart" title="No saved calculations yet" />
+      ) : (
+        <div className="overflow-x-auto max-h-80">
+          <table>
+            <thead><tr>{['Date', 'Age', 'Gender', 'Height', 'Weight', 'Activity', 'BMR', 'Daily calories'].map(h => <th key={h}>{h}</th>)}</tr></thead>
+            <tbody>
+              {history.map(h => (
+                <tr key={h._id}>
+                  <td className="whitespace-nowrap text-tp">{fmtDate(h.savedAt)}</td>
+                  <td className="text-ts">{h.age}</td>
+                  <td className="text-ts">{h.gender}</td>
+                  <td className="text-ts">{fmtNum(h.heightCm)} cm</td>
+                  <td className="text-ts">{fmtNum(h.weightKg)} kg</td>
+                  <td className="text-ts">{h.activity || '—'}</td>
+                  <td className="num text-tp">{fmtNum(h.bmr)}</td>
+                  <td className="num text-tp font-semibold">{fmtNum(h.calorieRequirement)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  );
+}
+
+// ── Preparation Calendar history — read-only mirror of the mobile app's ────
+// saved, server-computed snapshots. Days and T20 use two entirely separate
+// lookup tables (see backend/utils/preparationCalendar.js) — each row below
+// is always labelled with its own format so the two series are never
+// conflated, and the stored weeksForPreparation/protocol/row are shown
+// verbatim, never re-derived here.
+function PrepCalendarHistoryCard({ history }) {
+  if (history === undefined) return <Skeleton className="h-32 w-full" />;
+  return (
+    <Card title="Preparation Calendar" subtitle="Saved plans · Days and T20 formats shown separately">
+      {history === null ? (
+        <EmptyState icon="chart" title="Couldn't load Preparation Calendar history" hint="Try reloading this athlete." />
+      ) : history.length === 0 ? (
+        <EmptyState icon="chart" title="No saved preparation plans yet" />
+      ) : (
+        <div className="overflow-x-auto max-h-80">
+          <table>
+            <thead><tr>{['Date', 'Format', 'Week', 'Phase', 'Volume', 'Gym intensity', 'Focus'].map(h => <th key={h}>{h}</th>)}</tr></thead>
+            <tbody>
+              {history.map(h => (
+                <tr key={h._id}>
+                  <td className="whitespace-nowrap text-tp">{fmtDate(h.savedAt)}</td>
+                  <td className="text-ts uppercase text-xs font-semibold">{h.format}</td>
+                  <td className="text-ts">{h.week ?? '—'}</td>
+                  <td className="text-tp">{h.row?.phase || '—'}</td>
+                  <td className="text-ts">{h.row?.volume || '—'}</td>
+                  <td className="text-ts">{h.row?.gymIntensity || '—'}</td>
+                  <td className="text-ts max-w-xs truncate" title={h.row?.focus}>{h.row?.focus || '—'}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  );
+}
+
 // ── Body composition — mirrors the mobile app's analysis view ──────────────
 function GradePill({ grade }) {
   return (
@@ -1679,8 +1775,11 @@ function BodyCompositionCard({ data, onEdit, onDelete }) {
   const latest = data?.latest;
   const fmt = (v, d = 1) => (v == null || Number.isNaN(v) ? '—' : Number(v).toFixed(d));
 
-  // Recompute the full analysis from the stored measurements (same engine as the app).
-  const r = latest ? computeBCA(latest) : null;
+  // Reads back the frozen stored result (never recomputed from raw inputs —
+  // see utils/bodyComposition.js's readResult for why) — only a record with
+  // no stored primary result at all falls back to a live recompute.
+  const read = latest ? readResult(latest) : null;
+  const r = read?.result || null;
 
   if (!latest || !r) {
     return (
@@ -1730,13 +1829,25 @@ function BodyCompositionCard({ data, onEdit, onDelete }) {
     ['Non-Muscle Lean Fluids', pctOf(r.nonMuscleFluid),   r.nonMuscleFluid,    null],
   ];
 
-  const history = (data?.history || []).map(h => ({ h, c: computeBCA(h) }));
+  const history = (data?.history || []).map(h => {
+    const hr = readResult(h);
+    return { h, c: hr.result, isLegacyEstimate: hr.isLegacyEstimate, hasVersion: hr.hasVersion };
+  });
 
   return (
     <div className="space-y-4">
       <Card title={`Body composition · ${male ? 'Male' : 'Female'}`} subtitle={`Latest estimate ${fmtDate(latest.date)}${history.length ? ` · ${history.length} earlier` : ''}`}
             actions={
               <div className="flex items-center gap-3">
+                {!read.hasVersion && (
+                  <span className="inline-flex items-center px-2 py-0.5 rounded text-xs font-semibold whitespace-nowrap"
+                        style={{ background: 'rgb(var(--c-bg-alt))', color: 'rgb(var(--c-ts))' }}
+                        title={read.isLegacyEstimate
+                          ? 'This record has no stored result — the value shown is recalculated live from raw measurements using the current formula, which may differ from what was originally shown.'
+                          : 'This record has a stored result, but no formula-version tag — it predates version tracking.'}>
+                    {read.isLegacyEstimate ? 'Legacy · Formula version unknown — recalculated estimate' : 'Legacy · Formula version unknown'}
+                  </span>
+                )}
                 <span className="inline-flex items-center gap-2 text-sm font-semibold text-tp whitespace-nowrap">
                   <span className="w-2.5 h-2.5 rounded-full" style={{ background: ip.overallColor }} aria-hidden="true" />
                   {ip.overallLabel}
@@ -1893,5 +2004,167 @@ function BodyCompositionCard({ data, onEdit, onDelete }) {
         );
       })()}
     </div>
+  );
+}
+
+// ── Motion Lab (Posture / Running / Bowling) — read-only history ───────────
+// Mirrors the mobile Finding-based results exactly as stored: every value,
+// interpretation, formula, source and limitation shown here comes straight
+// from the saved MotionLabAssessment document (GET /admin/athletes/:id/
+// motion-lab) — nothing is recomputed or recalculated in the browser, so
+// this can never drift from what the athlete actually saw at save time.
+const ML_TOOLS = [
+  ['posture', 'Posture', 'body'],
+  ['running', 'Running', 'activity'],
+  ['bowling', 'Bowling', 'activity'],
+];
+
+const ML_STATE_COLOR = {
+  within_reference: 'green',
+  possible_deviation: 'yellow',
+  review_suggested: 'yellow',
+  inconclusive: 'blue',
+  unavailable: 'gray',
+};
+const ML_STATE_LABEL = {
+  within_reference: 'Within reference',
+  possible_deviation: 'Possible deviation',
+  review_suggested: 'Review suggested',
+  inconclusive: 'Inconclusive',
+  unavailable: 'Unavailable',
+};
+
+function FindingCard({ f }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="card-inset rounded-lg p-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="text-sm font-semibold text-tp">{f.label}</div>
+          <div className="text-xs text-ts mt-0.5">{f.view}</div>
+        </div>
+        <div className="text-right shrink-0">
+          <div className="text-sm font-semibold text-tp">
+            {f.value == null ? '—' : f.value}{f.unit ? ` ${f.unit}` : ''}
+          </div>
+          <Badge color={ML_STATE_COLOR[f.interpretationState] || 'gray'}>
+            {ML_STATE_LABEL[f.interpretationState] || f.interpretationState}
+          </Badge>
+        </div>
+      </div>
+      {f.interpretationText && <p className="text-xs text-ts mt-2">{f.interpretationText}</p>}
+      <button onClick={() => setOpen(o => !o)} className="text-xs text-accent mt-2 hover:underline">
+        {open ? 'Hide technical details' : 'Show technical details'}
+      </button>
+      {open && (
+        <div className="mt-2 pt-2 border-t border-bdr text-xs text-ts space-y-1">
+          {f.formula && <div><span className="text-tp font-medium">Formula: </span>{f.formula}</div>}
+          {f.landmarksUsed?.length > 0 && <div><span className="text-tp font-medium">Landmarks: </span>{f.landmarksUsed.join(', ')}</div>}
+          {f.referenceSource && <div><span className="text-tp font-medium">Reference: </span>{f.referenceSource}</div>}
+          {f.limitations && <div><span className="text-tp font-medium">Limitations: </span>{f.limitations}</div>}
+          <div><span className="text-tp font-medium">Confidence: </span>{f.confidence}</div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// Posture nests findings per view ({frontal, sagittal}); running/bowling
+// keep a flat findings array on results. Legacy records (pre-Finding
+// system) have no findings array at all — never fabricated, just absent.
+function findingGroups(a) {
+  if (a.tool === 'posture') {
+    const groups = [];
+    if (a.results?.frontal) groups.push({ label: 'Frontal', findings: a.results.frontal.findings || [], legacyResults: a.results.frontal.results });
+    if (a.results?.sagittal) groups.push({ label: 'Sagittal', findings: a.results.sagittal.findings || [], legacyResults: a.results.sagittal.results });
+    return groups;
+  }
+  return [{ label: null, findings: a.results?.findings || [], legacyResults: null }];
+}
+
+function AssessmentRow({ a }) {
+  const [open, setOpen] = useState(false);
+  const groups = findingGroups(a);
+  const totalFindings = groups.reduce((n, g) => n + g.findings.length, 0);
+  return (
+    <div className="card-inset rounded-xl overflow-hidden">
+      <button onClick={() => setOpen(o => !o)} className="w-full flex items-center justify-between gap-3 p-3 text-left">
+        <div className="flex items-center gap-2 min-w-0">
+          <Icon name={ML_TOOLS.find(([k]) => k === a.tool)?.[2] || 'activity'} className="w-4 h-4 text-ts shrink-0" />
+          <span className="text-sm font-semibold text-tp capitalize">{a.tool}</span>
+          <span className="text-xs text-ts">{fmtDate(a.assessedAt)}</span>
+          {a.isLegacy && <Badge color="gray">Legacy · Not validated</Badge>}
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <span className="text-xs text-ts">{totalFindings} finding{totalFindings === 1 ? '' : 's'}</span>
+          <Icon name="chevron" className={`w-4 h-4 text-ts transition-transform ${open ? 'rotate-90' : ''}`} />
+        </div>
+      </button>
+      {open && (
+        <div className="px-3 pb-3 space-y-3">
+          <div className="text-xs text-ts card-inset rounded-lg p-2">
+            Skeleton view not available for stored assessments — raw pose landmarks aren't persisted server-side, only the computed findings below.
+          </div>
+          {groups.map((g, i) => (
+            <div key={i}>
+              {g.label && <div className="text-xs font-semibold text-ts uppercase tracking-wide mb-2">{g.label}</div>}
+              {g.findings.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {g.findings.map(f => <FindingCard key={f.id} f={f} />)}
+                </div>
+              ) : g.legacyResults?.length > 0 ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  {g.legacyResults.map((r, j) => (
+                    <div key={j} className="card-inset rounded-lg p-3">
+                      <div className="text-sm font-semibold text-tp">{r.label}</div>
+                      <div className="text-sm text-ts mt-0.5">{r.value}</div>
+                      {r.detail && <div className="text-xs text-ts mt-1">{r.detail}</div>}
+                    </div>
+                  ))}
+                </div>
+              ) : (
+                <div className="text-xs text-ts">No findings recorded for this view.</div>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function MotionLabCard({ assessments }) {
+  const [tool, setTool] = useState('all');
+
+  if (assessments === undefined) return <Skeleton className="h-48 w-full" />;
+  if (assessments === null) {
+    return (
+      <Card title="Motion Lab">
+        <EmptyState icon="activity" title="Couldn't load Motion Lab history" hint="Try reloading this athlete." />
+      </Card>
+    );
+  }
+
+  const filtered = tool === 'all' ? assessments : assessments.filter(a => a.tool === tool);
+
+  return (
+    <Card title="Motion Lab" subtitle="Posture, Running and Bowling — the exact saved result the athlete saw, never recalculated here.">
+      <div className="flex gap-2 mb-4 flex-wrap">
+        {[['all', 'All'], ...ML_TOOLS.map(([k, l]) => [k, l])].map(([k, l]) => (
+          <button key={k} onClick={() => setTool(k)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-medium transition ${tool === k ? 'bg-accent text-white' : 'text-ts hover:text-tp hover:bg-card'}`}>
+            {l}
+          </button>
+        ))}
+      </div>
+      {filtered.length === 0 ? (
+        <EmptyState icon="activity" title="No Motion Lab assessments yet"
+                    hint="Appears here once the athlete completes a Posture, Running or Bowling analysis in the app." />
+      ) : (
+        <div className="space-y-2">
+          {filtered.map(a => <AssessmentRow key={a._id} a={a} />)}
+        </div>
+      )}
+    </Card>
   );
 }

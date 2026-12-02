@@ -4,6 +4,11 @@
 
 const log10 = (x) => Math.log(x) / Math.log(10);
 
+// Mirrors lib/screens/body_composition_screen.dart's kBodyCompFormulaVersion
+// exactly — must stay in lockstep with the mobile constant. Tag any NEW
+// admin-entered record with this so it isn't perpetually shown as "Legacy".
+export const BODY_COMP_FORMULA_VERSION = 'navy-2026-09';
+
 export function computeBCA({ isMale, weightKg, heightCm, neckCm, abdomenCm, hipCm }) {
   if (!weightKg || !heightCm || !neckCm || !abdomenCm) return null;
 
@@ -48,6 +53,72 @@ export function computeBCA({ isMale, weightKg, heightCm, neckCm, abdomenCm, hipC
     appendicularToTotal: (asm / weightKg) * 100,
     axialToTotal: (axial / weightKg) * 100,
   };
+}
+
+// True when a stored record carries its own frozen primary results — the
+// server only ever stores bfPercent/bfKg/lbm/smmPercent/smi/ffmi (what the
+// mobile app's sync payload sends), never the full LBM-breakdown. A record
+// with these is NEVER recomputed from raw circumference inputs, regardless
+// of whether formulaVersion is also present.
+export function hasStoredResult(rec) {
+  return rec != null
+    && typeof rec.bfPercent === 'number'
+    && typeof rec.bfKg === 'number'
+    && typeof rec.lbm === 'number'
+    && typeof rec.weightKg === 'number'
+    && typeof rec.heightCm === 'number';
+}
+
+// Reconstructs the full analysis from a record's STORED primary results
+// (bfPercent/bfKg/lbm/smmPercent/smi/ffmi) — never re-derives bfPercent/bfKg
+// /lbm themselves from raw inputs, so this is immune to the log-formula's
+// constants changing later. The secondary LBM-breakdown fields (bmc/lst/tsm/
+// organs/etc.) aren't stored server-side at all, so they're derived here
+// from the STORED lbm using the same fixed ratio constants computeBCA uses
+// (0.065/0.935/0.5829/0.75/0.25/...) — those ratios are not part of the
+// versioned bf%-log-formula (see kBodyCompFormulaVersion's own comment in
+// lib/screens/body_composition_screen.dart), so deriving from a frozen lbm
+// reproduces exactly what a true full snapshot would have stored.
+export function fromStoredResult(rec) {
+  const { isMale, weightKg, heightCm, bfPercent, bfKg, lbm, smmPercent, smi, ffmi } = rec;
+  const bmc             = lbm * 0.065;
+  const lst             = lbm * 0.935;
+  const tsm             = lst * 0.5829;
+  const essentialOrgans = lst * 0.1230;
+  const skinConnective  = lst * 0.1123;
+  const nonMuscleFluid  = lst * 0.1818;
+  const asm             = tsm * 0.75;
+  const axial           = tsm * 0.25;
+  return {
+    isMale, weightKg, heightCm,
+    neckCm: rec.neckCm, abdomenCm: rec.abdomenCm, hipCm: rec.hipCm,
+    bfPercent, bfKg, lbm, bmc, lst, tsm,
+    essentialOrgans, skinConnective, nonMuscleFluid, asm, axial,
+    smmPercent: typeof smmPercent === 'number' ? smmPercent : (tsm / weightKg) * 100,
+    smi: typeof smi === 'number' ? smi : tsm / ((heightCm / 100) ** 2),
+    relativeAsm: (asm / weightKg) * 100,
+    mbr: lbm / bmc,
+    ffmi: typeof ffmi === 'number' ? ffmi : lbm / ((heightCm / 100) ** 2),
+    appendicularToTotal: (asm / weightKg) * 100,
+    axialToTotal: (axial / weightKg) * 100,
+  };
+}
+
+// The one entry point admin UI should call to read back a record's result.
+// Prefers the frozen stored snapshot always; only falls back to a genuine
+// live recompute (from raw circumference inputs, via the formula that is
+// CURRENTLY in this bundle) for a record that truly lacks stored primary
+// results — e.g. a very old entry predating server-side bfPercent storage.
+// [isLegacyEstimate] distinguishes "frozen but unversioned" (bfPercent is
+// real, just no formulaVersion tag) from "genuinely recomputed just now"
+// (no stored result existed at all) — both get a legacy label in the UI,
+// worded differently per lib/screens/body_composition_screen.dart's
+// isLegacyEstimate convention.
+export function readResult(rec) {
+  if (hasStoredResult(rec)) {
+    return { result: fromStoredResult(rec), isLegacyEstimate: false, hasVersion: typeof rec.formulaVersion === 'string' && rec.formulaVersion.length > 0 };
+  }
+  return { result: computeBCA(rec), isLegacyEstimate: true, hasVersion: false };
 }
 
 // ── Grades (label + color) — mirror the mobile grading functions ──────────────
