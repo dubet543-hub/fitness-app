@@ -50,6 +50,7 @@ app.use('/api/calorie-calculator', require('./routes/calorieCalculator'));
 app.use('/api/preparation-calendar', require('./routes/preparationCalendar'));
 app.use('/api/subscription', require('./routes/subscription'));
 app.use('/api/admin', require('./routes/admin'));
+app.use('/api/app-version', require('./routes/appVersion'));
 // Motion Lab (Step 19C.2/19C.3) — implemented and tested, including
 // server-side release-holdback, subscription and 14-day cooldown
 // enforcement, but still deliberately NOT wired into the live server by

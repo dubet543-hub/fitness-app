@@ -36,8 +36,8 @@ void main() {
     AppConfig.debugSet('MOTION_LAB_SERVER_ELIGIBILITY', null);
   });
 
-  group('Rollout flag off (production default)', () {
-    test('passes on local-allow alone — no network call is made at all', () async {
+  group('Server is unconditional (the rollout flag is no longer read)', () {
+    test('the server is consulted even with the flag off — it is the primary source now, not opt-in', () async {
       AppConfig.debugSet('MOTION_LAB_SERVER_ELIGIBILITY', null);
       bool networkCalled = false;
       final result = await withMockHttp(
@@ -46,17 +46,20 @@ void main() {
           isLocalLocked: () async => false,
           localNextAvailable: () async => null,
         ),
-        (req) async { networkCalled = true; return jsonResponse({}, 200); },
+        (req) async { networkCalled = true; return jsonResponse({'tool': 'posture', 'eligible': true, 'reasonCode': 'OK'}, 200); },
       );
       expect(result.allowed, true);
-      expect(networkCalled, false, reason: 'the flag is off — the server must never be consulted');
+      expect(networkCalled, true, reason: 'server-as-source-of-truth: the flag no longer gates this call');
     });
 
-    test('local cooldown alone still blocks when the flag is off', () async {
-      final result = await MotionLabEligibilityController.check(
-        tool: MotionLabTool.posture,
-        isLocalLocked: () async => true,
-        localNextAvailable: () async => DateTime.now().add(const Duration(days: 5)),
+    test('a local cooldown alone, with the server unreachable, still blocks (local is the offline fallback)', () async {
+      final result = await withMockHttp(
+        () => MotionLabEligibilityController.check(
+          tool: MotionLabTool.posture,
+          isLocalLocked: () async => true,
+          localNextAvailable: () async => DateTime.now().add(const Duration(days: 5)),
+        ),
+        (req) async => throw Exception('Connection refused'),
       );
       expect(result.allowed, false);
       expect(result.decision, MotionLabGateDecision.localCooldown);
@@ -158,19 +161,22 @@ void main() {
       expect(MotionLabEligibilityController.messageFor(result), isNotEmpty);
     });
 
-    test('item 19: a local cooldown stricter than the server blocks, without even calling the server', () async {
+    test('item 19 (superseded): a local cooldown stricter than the server no longer blocks — the server wins', () async {
+      // Server-as-source-of-truth: a stale/stricter LOCAL cooldown must
+      // never override a server that says this account is actually
+      // eligible — local is only ever a fallback for when the server
+      // can't be reached, never a veto over it.
       bool networkCalled = false;
       final result = await withMockHttp(
         () => MotionLabEligibilityController.check(
           tool: MotionLabTool.posture,
-          isLocalLocked: () async => true, // local says locked
+          isLocalLocked: () async => true, // local (stale) says locked
           localNextAvailable: () async => DateTime.now().add(const Duration(days: 3)),
         ),
         (req) async { networkCalled = true; return jsonResponse({'tool': 'posture', 'eligible': true, 'reasonCode': 'OK'}, 200); },
       );
-      expect(result.allowed, false);
-      expect(result.decision, MotionLabGateDecision.localCooldown);
-      expect(networkCalled, false, reason: 'local denial short-circuits before any server call');
+      expect(result.allowed, true, reason: 'the server is primary and is consulted first — it overrides a stale local lock');
+      expect(networkCalled, true);
     });
 
     test('item 20: a backend denial overrides local permission', () async {

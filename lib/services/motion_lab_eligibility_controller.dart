@@ -38,21 +38,21 @@ class MotionLabGateResult {
   bool get allowed => decision == MotionLabGateDecision.allow;
 }
 
-/// Shared gate for every Motion Lab navigation entry point. Two independent
-/// checks are combined with AND — a local allow can never override a
-/// server denial, and (per the same principle, the other direction) is not
-/// itself bypassed just because the server said yes:
+/// Shared gate for every Motion Lab navigation entry point. The backend's
+/// GET /eligibility is now the PRIMARY and first-consulted source (the Step
+/// 19C.10 rollout flag, `ApiService.motionLabServerEligibilityEnabled`, is
+/// no longer read here) — see this session's "server-as-source-of-truth"
+/// decision: local storage is unreliable (it can be stale, cleared, or out
+/// of sync with what the server actually has) and must never be the thing
+/// that decides access on its own.
 ///
-///  1. The existing LOCAL 14-day cooldown (LocalLogStore.*Locked) — always
-///     checked, regardless of the rollout flag below. This is what every
-///     entry point already did before Step 19C.10 and is kept as an
-///     always-on safeguard.
-///  2. The backend's GET /eligibility — ONLY checked when
-///     ApiService.motionLabServerEligibilityEnabled is true (off by
-///     default in production — see that getter's own comment for why).
-///     When it IS on and the server can't be reached or returns something
-///     unparsable, this fails CLOSED (denies this specific attempt) rather
-///     than silently falling back to "local said yes, so allow".
+/// The existing LOCAL 14-day cooldown (LocalLogStore.*NextAvailable) is now
+/// consulted ONLY as a fallback, and only to produce a more specific denial
+/// (a cooldown date) when the server can't be reached — it is never used to
+/// deny a tap the server would have allowed (it isn't checked until after
+/// the server call fails), and it is never used to ALLOW a tap either: an
+/// unreachable/unparsable server response still fails CLOSED, exactly as
+/// before, whether or not local thinks the tool is unlocked.
 ///
 /// Never caches an "eligible" result across calls or across taps — each
 /// check is a fresh request, since eligibility (especially the cooldown)
@@ -69,15 +69,6 @@ class MotionLabEligibilityController {
     // response that comes back after an account switch (sign-out/sign-in
     // mid-request) is never applied to the wrong account's navigation.
     final startedForAccount = LocalLogStore.currentAccountId;
-
-    if (await isLocalLocked()) {
-      final next = await localNextAvailable();
-      return MotionLabGateResult(MotionLabGateDecision.localCooldown, nextAvailableAt: next);
-    }
-
-    if (!ApiService.motionLabServerEligibilityEnabled) {
-      return const MotionLabGateResult(MotionLabGateDecision.allow);
-    }
 
     try {
       final eligibility = await ApiService.fetchMotionLabEligibility(tool);
@@ -98,9 +89,15 @@ class MotionLabEligibilityController {
       );
     } catch (e) {
       // Network failure, expired JWT, server error, or a response this
-      // client build couldn't parse — every one of these fails closed.
-      // "The backend is required here but unreachable" must never be
-      // read as "so allow it locally instead".
+      // client build couldn't parse. The server is the source of truth and
+      // is required here, so being unable to reach it must never be read
+      // as "so allow it locally instead" — this still fails CLOSED. Local
+      // storage is consulted only now, and only to turn that denial into a
+      // specific cooldown date when it has one; it never grants access.
+      if (await isLocalLocked()) {
+        final next = await localNextAvailable();
+        return MotionLabGateResult(MotionLabGateDecision.localCooldown, nextAvailableAt: next);
+      }
       final message = e is MotionLabApiException ? e.message : 'Could not reach the server.';
       return MotionLabGateResult(MotionLabGateDecision.serverUnavailable, message: message);
     }

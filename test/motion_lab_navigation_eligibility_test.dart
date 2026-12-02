@@ -147,8 +147,15 @@ void main() {
       int requestCount = 0;
       await withMockHttp(() async {
         await pumpExplore(t);
+        // ExploreTab's own lock-state load (now server-primary) fires its
+        // own requests on init — not the thing under test here, so the
+        // counter only starts once that's settled and the tiles are
+        // tappable.
+        requestCount = 0;
         // Two taps in immediate succession, before the first request's
-        // response has had a chance to arrive.
+        // response has had a chance to arrive. Denied (a non-cooldown
+        // reason) so the success path's own post-navigation reload never
+        // fires and can't inflate the count being checked here.
         await t.tap(find.text('Posture'));
         await t.tap(find.text('Posture'));
         await t.pumpAndSettle();
@@ -156,7 +163,7 @@ void main() {
       }, (req) async {
         requestCount++;
         await Future.delayed(const Duration(milliseconds: 30));
-        return jsonResponse({'tool': 'posture', 'eligible': true, 'reasonCode': 'OK'}, 200);
+        return jsonResponse({'tool': 'posture', 'eligible': false, 'reasonCode': 'SUBSCRIPTION_REQUIRED'}, 200);
       });
     });
   });

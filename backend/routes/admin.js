@@ -34,6 +34,16 @@ router.use('/motion-lab', require('./motionLabPilot'));
 // why this is a blanket switch with no "new users only" exemption.
 router.use(require('./adminCricketOnboarding'));
 
+// One-time legacy Body Composition formula migration — POST
+// /api/admin/body-composition/recompute-legacy. Dry-run by default; see
+// routes/adminBodyCompositionMigration.js.
+router.use(require('./adminBodyCompositionMigration'));
+
+// App version config (update-available prompt) — GET/PUT
+// /api/admin/app-version. See routes/appVersion.js for the athlete-facing
+// read endpoint this configures.
+router.use(require('./adminAppVersion'));
+
 // Trusted Motion Lab legacy-history migration (Step 19C.8) — a distinct
 // permission boundary from the athlete-facing Motion Lab API: reachable
 // only by an authenticated admin (inherits authenticate+requireAdmin

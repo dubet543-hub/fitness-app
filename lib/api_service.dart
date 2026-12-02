@@ -157,6 +157,11 @@ class AppConfig {
   /// specific misconfiguration, not a bug.
   static bool get motionLabServerEligibilityEnabled => get('MOTION_LAB_SERVER_ELIGIBILITY') == 'true';
 
+  /// Numeric App Store ID for the "update available" prompt's store link on
+  /// iOS (see AppVersionCheck.storeUrl). Optional — unset until an admin
+  /// records the real ID once the app has an actual App Store listing.
+  static String? get iosAppStoreId => get('IOS_APP_STORE_ID');
+
   /// Test seam only — lets a test flip a config value (e.g. the rollout
   /// flag above) without needing a real assets/config.json. Never called
   /// from production code.
@@ -567,6 +572,25 @@ class ApiService {
     return list.cast<Map<String, dynamic>>();
   }
 
+  /// Same request as [fetchBodyComposition], but throws instead of
+  /// returning `[]` on a non-200 response (expired/missing token, a
+  /// transient server error, etc). [fetchBodyComposition] treats "no rows"
+  /// and "the request failed" identically, which is fine for its existing
+  /// callers but wrong for a caller that needs to fall back to a local
+  /// cache specifically when the SERVER call failed — a legitimately empty
+  /// history must still read as empty, not as "go use the cache".
+  static Future<List<Map<String, dynamic>>> fetchBodyCompositionOrThrow() async {
+    final res = await _send(http.get(
+      Uri.parse('$_baseUrl/body-composition'),
+      headers: await _authHeaders(),
+    ), timeout: _bulkRequestTimeout);
+    if (res.statusCode != 200) {
+      throw Exception(_body(res)['error'] ?? 'Could not load body composition history');
+    }
+    final list = jsonDecode(res.body) as List<dynamic>;
+    return list.cast<Map<String, dynamic>>();
+  }
+
   // ── Calorie Calculator ───────────────────────────────────────────────────
   // Each save is ONE immutable history record (POST /api/calorie-calculator),
   // never an in-place update — see backend/routes/calorieCalculator.js.
@@ -968,5 +992,21 @@ class ApiService {
     ));
     if (res.statusCode != 200)
       throw Exception(_body(res)['error'] ?? 'Failed to delete');
+  }
+
+  /// GET /api/app-version?current=... — public, unauthenticated, reachable
+  /// before sign-in (same reasoning as [login]: no Authorization header).
+  /// Drives the in-app "update available" prompt; see AppVersionCheck.
+  static Future<Map<String, dynamic>> checkAppVersion(String currentVersion) async {
+    final res = await _send(http.get(
+      Uri.parse('$_baseUrl/app-version').replace(
+        queryParameters: {'current': currentVersion},
+      ),
+      headers: {'Content-Type': 'application/json'},
+    ));
+    if (res.statusCode != 200) {
+      throw Exception(_body(res)['error'] ?? 'Could not check for updates');
+    }
+    return _body(res);
   }
 }

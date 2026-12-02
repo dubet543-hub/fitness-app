@@ -6,6 +6,7 @@ import 'api_service.dart';
 import 'core/theme.dart';
 import 'screens/auth_screen.dart';
 import 'services/notification_service.dart';
+import 'widgets/app_update_gate.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -54,7 +55,7 @@ class FitnessApp extends StatelessWidget {
       theme: buildAppTheme(),
       darkTheme: buildAppTheme(),
       themeMode: ThemeMode.dark,
-      home: const AuthScreen(),
+      home: const AppUpdateGate(child: AuthScreen()),
     );
   }
 }

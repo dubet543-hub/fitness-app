@@ -33,6 +33,19 @@ const appSettingsSchema = new mongoose.Schema({
   // itself is a single switch, not a phased one.
   cricketOnboardingGateEnabled: { type: Boolean, default: false },
 
+  // key: 'appVersion' — drives the in-app "update available" prompt.
+  // Compared against the running app's own marketing version
+  // (pubspec.yaml's version, e.g. "1.0.1") on both platforms — build
+  // numbers differ per-platform for the same release, so the marketing
+  // version string is the only thing that's actually comparable across
+  // iOS and Android. `latest` just shows an optional/dismissible banner;
+  // a running version below `minimum` shows a non-dismissible block
+  // screen. Leaving `minimum` blank/equal-to-latest disables hard-blocking
+  // entirely — soft nudge only.
+  appVersionLatest:  { type: String, default: '' },
+  appVersionMinimum: { type: String, default: '' },
+  appVersionMessage: { type: String, default: '' }, // optional custom copy; falls back to a default in the app
+
   updatedAt: { type: Date, default: Date.now },
 });
 
@@ -64,6 +77,14 @@ appSettingsSchema.statics.cricketOnboarding = async function () {
   return this.findOneAndUpdate(
     { key: 'cricketOnboarding' },
     { $setOnInsert: { key: 'cricketOnboarding', cricketOnboardingGateEnabled: false } },
+    { new: true, upsert: true }
+  );
+};
+
+appSettingsSchema.statics.appVersion = async function () {
+  return this.findOneAndUpdate(
+    { key: 'appVersion' },
+    { $setOnInsert: { key: 'appVersion', appVersionLatest: '', appVersionMinimum: '', appVersionMessage: '' } },
     { new: true, upsert: true }
   );
 };

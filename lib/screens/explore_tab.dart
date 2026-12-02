@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import '../api_service.dart';
 import '../core/theme.dart';
 import '../posture_screen.dart';
 import '../running_analysis_screen.dart';
@@ -22,6 +23,12 @@ class _ExploreTabState extends State<ExploreTab> {
   DateTime? _runningNext;
   DateTime? _bowlingNext;
   bool _loading = true;
+  // True when the lock state shown is a local-cache fallback (the server
+  // couldn't be reached) rather than the live server answer — surfaced as a
+  // small, understated indicator so a stale/offline read is never presented
+  // as current without saying so. Never blocks the UI either way: a tool
+  // still opens/locks based on whatever source actually answered.
+  bool _offline = false;
   // Which tool (if any) currently has an eligibility check in flight —
   // guards against a second tap firing a duplicate check, and drives the
   // tile's own loading spinner (see _MotionToolRow).
@@ -33,15 +40,43 @@ class _ExploreTabState extends State<ExploreTab> {
     _loadLockState();
   }
 
+  /// Server-primary lock-state read, per tool: the server's GET /eligibility
+  /// already combines release-holdback + subscription + the 14-day cooldown
+  /// into one answer, so a cooldown-specific [nextAvailable] date is only
+  /// derived when that's actually why it's not eligible — any other denial
+  /// reason (paywall, release holdback) is handled separately at tap time by
+  /// FeatureGate, not by this row's date-based lock display. Falls back to
+  /// the local-storage-derived date if the server can't be reached, so a
+  /// user can still see *something* offline rather than a blank/broken row
+  /// — this is the one place local storage still matters for Motion Lab.
+  Future<DateTime?> _serverOrLocalNextAvailable(
+    MotionLabTool tool,
+    Future<DateTime?> Function() localFallback,
+  ) async {
+    try {
+      final eligibility = await ApiService.fetchMotionLabEligibility(tool);
+      if (!eligibility.eligible && eligibility.reasonCode == MotionLabReasonCode.cooldownActive) {
+        return eligibility.nextAvailableAt;
+      }
+      return null; // eligible, or denied for a non-cooldown reason — never locked by date either way
+    } catch (_) {
+      if (mounted) setState(() => _offline = true);
+      return localFallback();
+    }
+  }
+
   Future<void> _loadLockState() async {
-    final posture = await LocalLogStore.postureNextAvailable();
-    final running = await LocalLogStore.runningNextAvailable();
-    final bowling = await LocalLogStore.bowlingNextAvailable();
+    if (mounted) setState(() => _offline = false);
+    final results = await Future.wait([
+      _serverOrLocalNextAvailable(MotionLabTool.posture, LocalLogStore.postureNextAvailable),
+      _serverOrLocalNextAvailable(MotionLabTool.running, LocalLogStore.runningNextAvailable),
+      _serverOrLocalNextAvailable(MotionLabTool.bowling, LocalLogStore.bowlingNextAvailable),
+    ]);
     if (!mounted) return;
     setState(() {
-      _postureNext = posture;
-      _runningNext = running;
-      _bowlingNext = bowling;
+      _postureNext = results[0];
+      _runningNext = results[1];
+      _bowlingNext = results[2];
       _loading = false;
     });
   }
@@ -114,6 +149,19 @@ class _ExploreTabState extends State<ExploreTab> {
               'Camera-based movement and technique analysis. Each tool reopens 14 days after your last check.',
               style: TextStyle(color: kTextSecondary, fontSize: 15, height: 1.4),
             ),
+            if (_offline) ...[
+              const SizedBox(height: 10),
+              Row(
+                children: const [
+                  Icon(Icons.cloud_off_rounded, size: 14, color: kTextMuted),
+                  SizedBox(width: 6),
+                  Text(
+                    'Offline — showing cached state',
+                    style: TextStyle(color: kTextMuted, fontSize: 12.5, fontWeight: FontWeight.w500),
+                  ),
+                ],
+              ),
+            ],
             const SizedBox(height: 28),
 
             // ── Tools ───────────────────────────────────────────

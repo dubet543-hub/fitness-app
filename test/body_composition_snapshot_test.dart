@@ -10,6 +10,13 @@
 //     still opens without crashing and is honestly labelled, never silently
 //     presented as if it were a verified historical result.
 //
+// Also verifies the server-as-source-of-truth read path added to
+// _loadHistory(): there is no reachable server in this test environment, so
+// every test here exercises the offline-fallback branch (the same thing
+// the pre-existing network-dependent sync call already did) — reading
+// LocalLogStore exactly as before. The test below additionally asserts the
+// offline indicator this fallback must now surface.
+//
 // Widget-level, not unit-level: _BCA/_compute/_bcaFromEntry are private to
 // body_composition_screen.dart (Dart library privacy is per-file), so these
 // drive the real screen and assert on rendered text — the same technique
@@ -127,5 +134,21 @@ void main() {
     // _bcaFromEntry's fallback _compute() returns null for invalid
     // geometry; the screen must still render (empty-state), never throw.
     expect(t.takeException(), isNull);
+  });
+
+  testWidgets(
+      'when the server is unreachable, falls back to on-device history and says so',
+      (t) async {
+    SharedPreferences.setMockInitialValues({});
+    await LocalLogStore.addBcaEntry(frozenSnapshotEntry());
+
+    await pumpScreen(t);
+
+    // No server is reachable in this test environment, so _loadHistory()
+    // must have taken its catch-and-fall-back branch — the local entry
+    // still renders (same assertion as the first test above) and the
+    // offline indicator is shown rather than silently hidden.
+    expect(find.text('12.3%', findRichText: true), findsWidgets);
+    expect(find.textContaining("couldn't reach the server"), findsOneWidget);
   });
 }

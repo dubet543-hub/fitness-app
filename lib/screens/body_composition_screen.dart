@@ -357,6 +357,11 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
   bool _locked  = false;            // true while within 2 weeks of last analysis
   DateTime? _nextAvailable;         // when a new analysis is permitted
   List<Map<String, dynamic>> _history = []; // stored measurements, oldest first
+  // True when this screen is showing the on-device cache because the server
+  // couldn't be reached (offline, timeout, server error) — never set just
+  // because the server legitimately returned an empty/short history, which
+  // is a real, valid state for a new athlete.
+  bool _usingOfflineCache = false;
 
   @override
   void initState() {
@@ -364,22 +369,113 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
     _loadHistory();
   }
 
+  /// Server is the primary source of truth (so a correction made there —
+  /// e.g. the one-time legacy-formula migration — is visible on next load,
+  /// with no app update needed for that). Local storage is read only as an
+  /// offline fallback; it's never silently preferred just because it's
+  /// faster. The two sources use different map shapes, so server records
+  /// are adapted to match LocalLogStore's shape (see
+  /// _serverEntryToLocalShape) and flow through the exact same, already-
+  /// tested _bcaFromEntry()/_BCA.fromSnapshot()/_BCA.hasSnapshot() pipeline
+  /// either way — one read path, not two parallel ones.
   Future<void> _loadHistory() async {
-    final history = await LocalLogStore.bcaHistory();
-    final locked  = await LocalLogStore.bcaLocked();
-    final next    = await LocalLogStore.bcaNextAvailable();
+    List<Map<String, dynamic>> history;
+    bool offline;
+    try {
+      final serverHistory = await ApiService.fetchBodyCompositionOrThrow();
+      // Server returns newest-first; every consumer below (trend charts,
+      // `.last` as "most recent") expects oldest-first, matching
+      // LocalLogStore's own append-only ordering — reverse once here so
+      // nothing downstream needs to know which source it came from.
+      history = serverHistory.reversed.map(_serverEntryToLocalShape).toList();
+      offline = false;
+    } catch (_) {
+      // Network failure / server unreachable / request timed out — the
+      // screen must still work with no connection, so fall back to
+      // whatever's cached on this device.
+      history = await LocalLogStore.bcaHistory();
+      offline = true;
+    }
+
+    final lastDate = history.isNotEmpty ? DateTime.tryParse(history.last['date'] as String? ?? '') : null;
+    final next = lastDate?.add(LocalLogStore.bcaInterval);
+    final locked = next != null && DateTime.now().isBefore(next);
+
     if (!mounted) return;
     setState(() {
-      _history       = history;
-      _locked        = locked;
-      _nextAvailable = next;
+      _history          = history;
+      _locked           = locked;
+      _nextAvailable    = next;
+      _usingOfflineCache = offline;
       _result        = history.isNotEmpty ? _bcaFromEntry(history.last) : null;
       _resultEntry   = history.isNotEmpty ? history.last : null;
-      _resultDate    = history.isNotEmpty ? DateTime.tryParse(history.last['date'] as String? ?? '') : null;
+      _resultDate    = lastDate;
       _loading       = false;
     });
     // Push any locally-stored readings that haven't reached the backend yet.
     unawaited(_syncPendingBca());
+  }
+
+  /// Converts one server-fetched record (GET /api/body-composition's JSON
+  /// shape — weightKg/heightCm/neckCm/abdomenCm/hipCm/bfPercent/etc.) into
+  /// the same map shape LocalLogStore entries use (weight/height/neck/
+  /// abdomen/hip/bfPercent/etc.), so the existing _bcaFromEntry() pipeline
+  /// handles both sources identically. The server only persists the 6
+  /// primary snapshot fields (bfPercent/bfKg/lbm/smmPercent/smi/ffmi) — the
+  /// secondary LBM-breakdown fields are deterministic functions of lbm/
+  /// weightKg alone via the SAME fixed ratio constants _compute() uses
+  /// (not part of the versioned log-formula), so they're derived here
+  /// rather than re-fetched. This never touches bfPercent/bfKg/lbm/
+  /// smmPercent/smi/ffmi themselves — only fills in fields the server
+  /// schema doesn't store, exactly like the admin frontend does for the
+  /// same gap.
+  static Map<String, dynamic> _serverEntryToLocalShape(Map<String, dynamic> s) {
+    final out = <String, dynamic>{
+      'date': s['date'],
+      'isMale': s['isMale'],
+      'weight': s['weightKg'],
+      'height': s['heightCm'],
+      'neck': s['neckCm'],
+      if (s['abdomenCm'] != null) 'abdomen': s['abdomenCm'],
+      if (s['hipCm'] != null) 'hip': s['hipCm'],
+    };
+
+    final formulaVersion = s['formulaVersion'] as String?;
+    final bfPercent = s['bfPercent'];
+    final bfKg = s['bfKg'];
+    final lbm = s['lbm'];
+    final weightKg = (s['weightKg'] as num?)?.toDouble();
+    if (formulaVersion != null && bfPercent is num && bfKg is num && lbm is num &&
+        weightKg != null && weightKg > 0) {
+      final lbmD = lbm.toDouble();
+      final bmc = lbmD * 0.065;
+      final lst = lbmD * 0.935;
+      final tsm = lst * 0.5829;
+      final asm = tsm * 0.75;
+      final axial = tsm * 0.25;
+      out.addAll({
+        'formulaVersion': formulaVersion,
+        'bfPercent': bfPercent,
+        'bfKg': bfKg,
+        'lbm': lbm,
+        'bmc': bmc,
+        'lst': lst,
+        'tsm': tsm,
+        'essentialOrgans': lst * 0.1230,
+        'skinConnective': lst * 0.1123,
+        'nonMuscleFluid': lst * 0.1818,
+        'asm': asm,
+        'axial': axial,
+        'smmPercent': s['smmPercent'],
+        'smi': s['smi'],
+        'relativeAsm': (asm / weightKg) * 100,
+        'mbr': lbmD / bmc,
+        'ffmi': s['ffmi'],
+        'appendicularToTotal': (asm / weightKg) * 100,
+        'axialToTotal': (axial / weightKg) * 100,
+      });
+    }
+    return out;
   }
 
   // Best-effort backfill: upload any local BCA readings not yet synced, so
@@ -566,6 +662,26 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
+            if (_usingOfflineCache) ...[
+              Container(
+                width: double.infinity,
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+                decoration: BoxDecoration(
+                  color: kCard,
+                  borderRadius: BorderRadius.circular(kRadiusSm),
+                  border: Border.all(color: kBorder, width: 0.6),
+                ),
+                child: const Row(children: [
+                  Icon(Icons.cloud_off_rounded, color: kTextMuted, size: 16),
+                  SizedBox(width: 10),
+                  Expanded(child: Text(
+                    "Showing data saved on this device — couldn't reach the server.",
+                    style: TextStyle(color: kTextSecondary, fontSize: 13, height: 1.3),
+                  )),
+                ]),
+              ),
+              const SizedBox(height: 12),
+            ],
             // Within the 2-week window the measurement analysis is locked and
             // only the interpretation of the latest reading is shown.
             if (_locked) _buildLockedBanner() else _buildInputCard(),
