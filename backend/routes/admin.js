@@ -29,6 +29,11 @@ router.use(require('./adminAssessments'));
 // safe regardless of the feature flags below.
 router.use('/motion-lab', require('./motionLabPilot'));
 
+// Mandatory Cricket Player Details onboarding gate — GET/PUT
+// /api/admin/cricket-onboarding. See routes/adminCricketOnboarding.js for
+// why this is a blanket switch with no "new users only" exemption.
+router.use(require('./adminCricketOnboarding'));
+
 // Trusted Motion Lab legacy-history migration (Step 19C.8) — a distinct
 // permission boundary from the athlete-facing Motion Lab API: reachable
 // only by an authenticated admin (inherits authenticate+requireAdmin
