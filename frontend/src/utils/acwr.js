@@ -1,3 +1,4 @@
+const ACUTE_LAMBDA = 2 / (7 + 1); // 0.25 — matches backend/utils/metrics.js and dashboard_metrics.dart
 const EWMA_LAMBDA = 2 / 29;
 
 export function num(value) {
@@ -70,28 +71,26 @@ export function scaledGrade(load) {
   return load <= 0 ? 0 : (Math.log(load) / Math.log(1000)) * 10;
 }
 
+// Acute = 7-day-equivalent EWMA (λ = 0.25), chronic = EWMA of acute (λ =
+// 2/29) — stepped on EVERY record in the (already zero-padded, see
+// buildDailyRecords) day grid, matching backend/utils/metrics.js's
+// loadSummary() and lib/services/dashboard_metrics.dart's series() exactly,
+// bit for bit. This used to compute a plain trailing-7-day rolling average
+// for "acute" instead of a true EWMA, which silently disagreed with both
+// the app and the backend admin dashboard — fixed so all three agree.
 export function buildFlutterSeries(records, getLoad) {
   if (!records.length) return [];
-  let chronic = 0;
+  let acute = 0, chronic = 0;
   const runningLoads = [];
 
   return records.map((record, i) => {
     const load = getLoad(record);
     runningLoads.push(load);
 
-    // Acute = 7-day rolling average (sum / 7)
-    const cutoff = new Date(record.date);
-    cutoff.setDate(cutoff.getDate() - 7);
-    const sum7 = records
-      .slice(0, i + 1)
-      .filter(r => new Date(r.date) > cutoff)
-      .reduce((sum, r) => sum + getLoad(r), 0);
-    const acute = sum7 / 7;
-
-    // Chronic = EWMA of acute values (not raw loads)
+    acute = i === 0 ? load : (load * ACUTE_LAMBDA) + (acute * (1 - ACUTE_LAMBDA));
     chronic = i === 0 ? acute : (acute * EWMA_LAMBDA) + (chronic * (1 - EWMA_LAMBDA));
 
-    // Running population std dev of all loads so far
+    // Running population std dev of all days' loads so far
     const n = runningLoads.length;
     const mean = runningLoads.reduce((a, b) => a + b, 0) / n;
     const sigma = n > 1
@@ -131,22 +130,14 @@ export function computeStats(sessions) {
     targetLow: 0, targetHigh: 0,
   };
 
-  // Per-record 7-day acute averages
-  const acuteByIdx = records.map((rec, i) => {
-    const cutoff = new Date(rec.date);
-    cutoff.setDate(cutoff.getDate() - 7);
-    const sum7 = records.slice(0, i + 1)
-      .filter(r => new Date(r.date) > cutoff)
-      .reduce((s, r) => s + r.totalLoad, 0);
-    return sum7 / 7;
-  });
-
-  // Chronic = EWMA of acute values
-  let chronic = 0;
-  for (let i = 0; i < acuteByIdx.length; i++) {
-    chronic = i === 0 ? acuteByIdx[i] : (acuteByIdx[i] * EWMA_LAMBDA) + (chronic * (1 - EWMA_LAMBDA));
+  // Same true EWMA as buildFlutterSeries — see its comment for why this
+  // used to diverge from the app/backend.
+  let acute = 0, chronic = 0;
+  for (let i = 0; i < records.length; i++) {
+    const load = records[i].totalLoad;
+    acute = i === 0 ? load : (load * ACUTE_LAMBDA) + (acute * (1 - ACUTE_LAMBDA));
+    chronic = i === 0 ? acute : (acute * EWMA_LAMBDA) + (chronic * (1 - EWMA_LAMBDA));
   }
-  const acute = acuteByIdx[acuteByIdx.length - 1];
 
   const loads = records.map(r => r.totalLoad);
   const mean = loads.reduce((a, b) => a + b, 0) / loads.length;
