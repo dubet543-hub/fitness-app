@@ -1,7 +1,7 @@
 import React, { useEffect, useId, useMemo, useState } from 'react';
 import InteractiveChart, { LegendToggle } from './InteractiveChart';
 import { monitorSeriesForAthlete } from '../utils/flutterWorkloadMonitorData';
-import { buildDailyRecords, buildFlutterSeries, dayKey } from '../utils/acwr';
+import { buildDailyRecords, buildFlutterSeries, dayKey, exertion as exertionOf } from '../utils/acwr';
 import { fmtDate, fmtNum } from '../utils/fmt';
 import { SERIES, STATUS, shortDate, chartOptions, lineDataset, barDataset, thresholdDataset } from '../utils/adminCharts';
 import { Button, Card, EmptyState, Icon, Metric, StatusValue } from './ui';
@@ -48,8 +48,6 @@ export function exertionStatus(v) {
   if (v >= 3.5) return { color: STATUS.good,     label: 'Light',     icon: 'check' };
   return              { color: STATUS.none,     label: 'Minimal',   icon: 'info' };
 }
-const exertionOf = load => (load > 0 ? (Math.log(load) / Math.log(1000)) * 10 : 0);
-
 const dayStart = d => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; };
 
 // Ranges are anchored on the athlete's most recent logged day, so a quiet week

@@ -1277,6 +1277,7 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
       '${d.day.toString().padLeft(2, '0')} ${_months[d.month - 1]} ${d.year}';
 
   Color _acwrColor(double v) {
+    if (v <= 0)   return kTextMuted;
     if (v < 0.8)  return kInfo;
     if (v <= 1.3) return kSuccess;
     if (v <= 1.5) return kWarn;
@@ -1284,6 +1285,7 @@ class _PDS extends State<PlayerStatsScreen> with SingleTickerProviderStateMixin 
   }
 
   String _acwrZone(double v) {
+    if (v <= 0)   return 'No data';
     if (v < 0.8)  return 'Undertraining';
     if (v <= 1.3) return 'Sweet spot';
     if (v <= 1.5) return 'Caution';

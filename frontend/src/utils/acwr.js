@@ -67,8 +67,16 @@ export function buildDailyRecords(sessions, now = new Date()) {
   return days;
 }
 
-export function scaledGrade(load) {
-  return load <= 0 ? 0 : (Math.log(load) / Math.log(1000)) * 10;
+// Day-level exertion (0–10), matching backend/utils/metrics.js's exertion()
+// and lib/services/dashboard_metrics.dart's WorkPoint.exertion getter
+// exactly — floors at 2 for a zero-load day (not 0), caps at 10. This used
+// to be a different, wrong log1000-scale formula that floored at 0; don't
+// confuse this with the legitimate, correctly-shared per-SESSION
+// `scaledGrade` field (TrainingSession.js, read via `s.scaledGrade`
+// elsewhere in this app) — that one really does use the log1000 formula
+// and is unrelated to this day-level metric.
+export function exertion(load) {
+  return load > 0 ? Math.min(10, 2.087 * Math.log(load / 50 + 1) + 2) : 2;
 }
 
 // Acute = 7-day-equivalent EWMA (λ = 0.25), chronic = EWMA of acute (λ =
@@ -105,7 +113,7 @@ export function buildFlutterSeries(records, getLoad) {
       acute,
       chronic,
       acwr: chronic === 0 ? 0 : acute / chronic,
-      exertion: scaledGrade(load),
+      exertion: exertion(load),
       zScore,
       targetLow: Math.round(chronic * 0.8),
       targetHigh: Math.round(chronic * 1.3),
