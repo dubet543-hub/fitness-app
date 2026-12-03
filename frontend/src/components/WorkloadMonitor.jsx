@@ -176,7 +176,7 @@ function SectionView({ series, accent, title, group, sessions, picked, onPick, o
       <div className="grid grid-cols-2 md:grid-cols-3 gap-3">
         <Metric label="Session load"   value={fmtNum(focus.load)}       sub="AU"           color={SERIES.load} />
         <Metric label="Exertion"       value={exertion.toFixed(1)}      status={exertionStatus(exertion)} color={STATUS.none} />
-        <Metric label="7-day acute"    value={fmtNum(focus.acute, 1)}   sub="AU · rolling" color={SERIES.acute} />
+        <Metric label="7-day acute"    value={fmtNum(focus.acute, 1)}   sub="AU · EWMA"    color={SERIES.acute} />
         <Metric label="Chronic (EWMA)" value={fmtNum(focus.chronic, 1)} sub="AU · 28-day"  color={SERIES.chronic} />
         <Metric label="ACWR"           value={focus.acwr > 0 ? focus.acwr.toFixed(2) : '—'} status={zone} color={STATUS.none} />
         <Metric label="Z-score"        value={z.toFixed(2)}             status={zStatus(z)} color={STATUS.none} />
