@@ -20,6 +20,11 @@ class NotificationService {
   // (AlarmManager entries outlive the app code that scheduled them).
   static const int _removedWakeAlarmId = 103;
   static const int _removedSessionReminderId = 104;
+  static const int _bodyCompId = 105;
+  // Persists the Body Composition screen's own computed "next available"
+  // date so the Notifications settings toggle can re-apply it without that
+  // page needing to know anything about body composition data.
+  static const _bodyCompNextAvailableKey = 'bodycomp_next_available';
 
   static Future<void> init() async {
     tz.initializeTimeZones();
@@ -88,6 +93,9 @@ class NotificationService {
       await scheduleEvening(enabled: prefs.getBool('notif_evening') ?? true);
     } catch (_) {}
     try {
+      await scheduleBodyCompReminder(enabled: prefs.getBool('notif_bodycomp') ?? true);
+    } catch (_) {}
+    try {
       await _plugin.cancel(_removedWakeAlarmId);
     } catch (_) {}
     try {
@@ -126,6 +134,82 @@ class NotificationService {
       "Don't forget to log today's training & skill Load before the day ends.",
       _nextInstanceOf(20, 0),
     );
+  }
+
+  /// Called by BodyCompositionScreen itself (on load and after every new
+  /// submission) whenever it (re)computes the 14-day "next available" date
+  /// — this is the one screen that actually knows that date, so it pushes
+  /// it here rather than this service trying to derive it independently.
+  /// Persists it so scheduleBodyCompReminder (below, called from the
+  /// Notifications settings toggle and from scheduleAll() at every
+  /// startup) can re-apply it without needing body composition data of
+  /// its own.
+  static Future<void> updateBodyCompNextAvailable(DateTime? nextAvailable) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (nextAvailable == null) {
+      await prefs.remove(_bodyCompNextAvailableKey);
+    } else {
+      await prefs.setString(_bodyCompNextAvailableKey, nextAvailable.toIso8601String());
+    }
+    final enabled = prefs.getBool('notif_bodycomp') ?? true;
+    try {
+      await scheduleBodyCompReminder(enabled: enabled, nextAvailable: nextAvailable);
+    } catch (_) {}
+  }
+
+  /// One-time reminder for the next Body Composition check-in, 14 days
+  /// after the last one — unlike the morning/evening reminders above, this
+  /// doesn't recur daily; it fires once, for whatever "next available" date
+  /// BodyCompositionScreen last reported (passed directly when it has it
+  /// fresh, else re-read from where updateBodyCompNextAvailable saved it —
+  /// e.g. when scheduleAll() re-arms this on a fresh app start).
+  static Future<void> scheduleBodyCompReminder({
+    bool enabled = true,
+    DateTime? nextAvailable,
+  }) async {
+    final prefs = await SharedPreferences.getInstance();
+    final next = nextAvailable ??
+        (() {
+          final iso = prefs.getString(_bodyCompNextAvailableKey);
+          return iso != null ? DateTime.tryParse(iso) : null;
+        })();
+
+    if (!enabled || next == null || !next.isAfter(DateTime.now())) {
+      try {
+        await _plugin.cancel(_bodyCompId);
+      } catch (_) {}
+      return;
+    }
+
+    final when = tz.TZDateTime.from(next, tz.local);
+    const title = 'Body Composition check-in';
+    const body = "It's been 14 days since your last measurement — "
+        'log a new one to keep tracking your progress.';
+    try {
+      await _plugin.zonedSchedule(
+        _bodyCompId,
+        title,
+        body,
+        when,
+        _details,
+        androidScheduleMode: AndroidScheduleMode.exactAllowWhileIdle,
+        uiLocalNotificationDateInterpretation:
+            UILocalNotificationDateInterpretation.absoluteTime,
+      );
+    } catch (_) {
+      try {
+        await _plugin.zonedSchedule(
+          _bodyCompId,
+          title,
+          body,
+          when,
+          _details,
+          androidScheduleMode: AndroidScheduleMode.inexactAllowWhileIdle,
+          uiLocalNotificationDateInterpretation:
+              UILocalNotificationDateInterpretation.absoluteTime,
+        );
+      } catch (_) {}
+    }
   }
 
   // TEMPORARY — for on-device verification only (sound, channel, permission

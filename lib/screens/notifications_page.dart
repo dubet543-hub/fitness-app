@@ -14,6 +14,7 @@ class NotificationsPage extends StatefulWidget {
 class _NotificationsPageState extends State<NotificationsPage> {
   bool _morningReminder = true;
   bool _eveningReminder = true;
+  bool _bodyCompReminder = true;
 
   @override
   void initState() {
@@ -26,6 +27,7 @@ class _NotificationsPageState extends State<NotificationsPage> {
     setState(() {
       _morningReminder = prefs.getBool('notif_morning') ?? true;
       _eveningReminder = prefs.getBool('notif_evening') ?? true;
+      _bodyCompReminder = prefs.getBool('notif_bodycomp') ?? true;
     });
   }
 
@@ -54,6 +56,15 @@ class _NotificationsPageState extends State<NotificationsPage> {
     } catch (_) {}
   }
 
+  Future<void> _setBodyComp(bool v) async {
+    setState(() => _bodyCompReminder = v);
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool('notif_bodycomp', v);
+    try {
+      await NotificationService.scheduleBodyCompReminder(enabled: v);
+    } catch (_) {}
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -76,6 +87,12 @@ class _NotificationsPageState extends State<NotificationsPage> {
               subtitle: "8:00 PM · Log today's training & skill session",
               value: _eveningReminder,
               onChanged: _setEvening,
+            ),
+            _ToggleItem(
+              title: 'Body Composition check-in',
+              subtitle: 'Reminds you 14 days after your last measurement',
+              value: _bodyCompReminder,
+              onChanged: _setBodyComp,
             ),
           ]),
           const SizedBox(height: 24),

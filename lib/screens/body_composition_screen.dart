@@ -6,6 +6,7 @@ import '../core/theme.dart';
 import '../api_service.dart';
 import '../services/local_log_store.dart';
 import '../services/entitlements.dart';
+import '../services/notification_service.dart';
 import '../widgets/feature_gate.dart';
 
 // ─── Formula versioning ─────────────────────────────────────────────────────
@@ -412,6 +413,10 @@ class _BodyCompositionScreenState extends State<BodyCompositionScreen> {
       _resultDate    = lastDate;
       _loading       = false;
     });
+    // Best-effort: (re)schedules the 14-day reminder notification for
+    // whichever date is now current — a no-op per the user's own toggle in
+    // Notifications settings, and never blocks the screen from loading.
+    unawaited(NotificationService.updateBodyCompNextAvailable(next));
     // Push any locally-stored readings that haven't reached the backend yet.
     unawaited(_syncPendingBca());
   }
