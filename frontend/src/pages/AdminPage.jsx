@@ -253,7 +253,7 @@ function AdminShell() {
   const sidebar = (
     <div className="flex flex-col h-full">
       <div className="px-5 h-20 flex items-center gap-3 border-b border-bdr">
-        <img src="/logo.png" alt="" className="h-8 w-auto" />
+        <img src="/logo-icon.png" alt="" className="h-8 w-auto" />
         <div className="leading-none">
           <div className="display text-[20px] text-tp">Solidcore AMS</div>
           <div className="text-[11px] font-semibold tracking-[0.2em] uppercase text-ts mt-1">Coach console</div>

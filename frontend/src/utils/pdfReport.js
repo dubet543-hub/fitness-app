@@ -97,7 +97,7 @@ function loadLogoDataUrl() {
         } catch { resolve(null); }
       };
       img.onerror = () => resolve(null);
-      img.src = '/logo.png';
+      img.src = '/logo-icon.png';
     });
   }
   return logoPromise;
@@ -109,7 +109,7 @@ function header(doc, title, subtitle, right, logoUrl) {
   doc.setFillColor(...BRAND); doc.rect(0, 26, PAGE_W, 1.2, 'F');
   let textX = M;
   if (logoUrl) {
-    const logoH = 10, logoW = logoH * (939 / 639);
+    const logoH = 10, logoW = logoH * (714 / 376);
     doc.addImage(logoUrl, 'PNG', M, 8, logoW, logoH, undefined, 'FAST');
     textX = M + logoW + 4;
   }

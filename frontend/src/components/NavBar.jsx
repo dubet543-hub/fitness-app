@@ -18,7 +18,7 @@ export default function NavBar() {
       <div className="max-w-7xl mx-auto flex items-center justify-between px-6 py-3">
         {/* Logo */}
         <div className="flex items-center gap-2.5">
-          <img src="/logo.png" alt="SolidCore AMS" className="h-9 w-auto" />
+          <img src="/logo-icon.png" alt="SolidCore AMS" className="h-9 w-auto" />
         </div>
 
         {/* Right side */}
