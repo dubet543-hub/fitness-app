@@ -79,14 +79,44 @@ function withLightPalette(fn) {
   try { return fn(); } finally { setChartTheme(prev); }
 }
 
+// Loads /logo.png once and caches it as a PNG data URL for doc.addImage —
+// jsPDF can't take a bare path, only a data URL/base64. Resolves to null
+// (header() just skips drawing it) if the image can't load, so a missing
+// asset never breaks report generation.
+let logoPromise = null;
+function loadLogoDataUrl() {
+  if (!logoPromise) {
+    logoPromise = new Promise(resolve => {
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const canvas = document.createElement('canvas');
+          canvas.width = img.naturalWidth; canvas.height = img.naturalHeight;
+          canvas.getContext('2d').drawImage(img, 0, 0);
+          resolve(canvas.toDataURL('image/png'));
+        } catch { resolve(null); }
+      };
+      img.onerror = () => resolve(null);
+      img.src = '/logo.png';
+    });
+  }
+  return logoPromise;
+}
+
 // ── Page furniture ────────────────────────────────────────────────────────────
-function header(doc, title, subtitle, right) {
+function header(doc, title, subtitle, right, logoUrl) {
   doc.setFillColor(...BAND); doc.rect(0, 0, PAGE_W, 26, 'F');
   doc.setFillColor(...BRAND); doc.rect(0, 26, PAGE_W, 1.2, 'F');
+  let textX = M;
+  if (logoUrl) {
+    const logoH = 10, logoW = logoH * (939 / 639);
+    doc.addImage(logoUrl, 'PNG', M, 8, logoW, logoH, undefined, 'FAST');
+    textX = M + logoW + 4;
+  }
   doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(15);
-  doc.text('SOLIDCORE AMS', M, 12);
+  doc.text('SOLIDCORE AMS', textX, 12);
   doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(190, 190, 195);
-  doc.text('COACH CONSOLE', M, 17.5);
+  doc.text('COACH CONSOLE', textX, 17.5);
   doc.setTextColor(255, 255, 255); doc.setFont('helvetica', 'bold'); doc.setFontSize(11);
   doc.text(title, PAGE_W - M, 12, { align: 'right' });
   doc.setFont('helvetica', 'normal'); doc.setFontSize(8.5); doc.setTextColor(190, 190, 195);
@@ -171,7 +201,7 @@ const tableStyle = {
 
 // ── Athlete report ────────────────────────────────────────────────────────────
 // options: { period: '7'|'14'|'28'|'90'|'all', sections: { workload, recovery, body, log }, condition }
-export function downloadAthleteReport(athlete, { sessions = [], bodyComposition = null, period = '28', sections = {}, condition = null } = {}) {
+export async function downloadAthleteReport(athlete, { sessions = [], bodyComposition = null, period = '28', sections = {}, condition = null } = {}) {
   const want = { workload: true, recovery: true, body: true, log: true, ...sections };
   const start = periodStart(period);
   const inPeriod = d => !start || new Date(d) >= start;
@@ -179,9 +209,10 @@ export function downloadAthleteReport(athlete, { sessions = [], bodyComposition 
   const full = buildSeries(athlete, sessions, 'total');
   const series = full.filter(d => inPeriod(d.date));
   const latest = full[full.length - 1];
+  const logoUrl = await loadLogoDataUrl();
   const doc = new jsPDF({ unit: 'mm', format: 'a4' });
 
-  let y = header(doc, 'Athlete performance report', `${periodLabel(period)}${start ? ` · ${dfmt(start)} – ${dfmt(new Date())}` : ''}`);
+  let y = header(doc, 'Athlete performance report', `${periodLabel(period)}${start ? ` · ${dfmt(start)} – ${dfmt(new Date())}` : ''}`, undefined, logoUrl);
 
   // Identity + condition
   doc.setFont('helvetica', 'bold'); doc.setFontSize(20); doc.setTextColor(...INK);
@@ -214,40 +245,49 @@ export function downloadAthleteReport(athlete, { sessions = [], bodyComposition 
     { label: 'Avg exertion', value: avgEx != null ? n1(avgEx) : '—', note: avgEx != null ? exertionStatus(avgEx).label : undefined, color: avgEx != null ? exertionStatus(avgEx).color : undefined },
   ]));
 
-  // Workload
-  if (want.workload && series.length) {
-    const imgs = withLightPalette(() => {
-      const labels = series.map(d => dshort(d.date));
-      const load = chartImage({
-        type: 'bar',
-        data: { labels, datasets: [
-          { ...lineDataset('7-day acute', series.map(d => d.acute), SERIES.acute), order: 1 },
-          { ...lineDataset('Chronic', series.map(d => d.chronic), SERIES.chronic), order: 2 },
-          { ...barDataset('Session load', series.map(d => Math.round(d.load)), SERIES.load), order: 3 },
-        ] },
-        options: chartOptions({ xTicks: 10 }),
+  // Workload — Training, Skill and Daily total, each with its own load and ACWR charts
+  if (want.workload) {
+    const tools = [
+      { key: 'training', title: 'Training load', sub: 'Pitch/gym training sessions only' },
+      { key: 'skill', title: 'Skill load', sub: 'Skill/technical sessions only' },
+      { key: 'total', title: 'Daily total load', sub: 'Training + skill combined, per day' },
+    ];
+    tools.forEach(({ key, title, sub }) => {
+      const toolSeries = key === 'total' ? series : buildSeries(athlete, sessions, key).filter(d => inPeriod(d.date));
+      if (!toolSeries.length) return;
+      const imgs = withLightPalette(() => {
+        const labels = toolSeries.map(d => dshort(d.date));
+        const load = chartImage({
+          type: 'bar',
+          data: { labels, datasets: [
+            { ...lineDataset('7-day acute', toolSeries.map(d => d.acute), SERIES.acute), order: 1 },
+            { ...lineDataset('Chronic', toolSeries.map(d => d.chronic), SERIES.chronic), order: 2 },
+            { ...barDataset('Session load', toolSeries.map(d => Math.round(d.load)), SERIES.load), order: 3 },
+          ] },
+          options: chartOptions({ xTicks: 10 }),
+        });
+        const n = toolSeries.length;
+        const acwr = chartImage({
+          type: 'line',
+          data: { labels, datasets: [
+            lineDataset('ACWR', toolSeries.map(d => Math.min(d.acwr, 2.5)), SERIES.load, { fill: true }),
+            thresholdDataset('1.5', 1.5, n, STATUS.critical),
+            thresholdDataset('1.3', 1.3, n, STATUS.good),
+            thresholdDataset('0.8', 0.8, n, STATUS.info),
+          ] },
+          options: chartOptions({ yMin: 0, yMax: 2.5, xTicks: 10 }),
+        });
+        return { load, acwr, colors: { load: SERIES.load, acute: SERIES.acute, chronic: SERIES.chronic, good: STATUS.good, critical: STATUS.critical, info: STATUS.info } };
       });
-      const n = series.length;
-      const acwr = chartImage({
-        type: 'line',
-        data: { labels, datasets: [
-          lineDataset('ACWR', series.map(d => Math.min(d.acwr, 2.5)), SERIES.load, { fill: true }),
-          thresholdDataset('1.5', 1.5, n, STATUS.critical),
-          thresholdDataset('1.3', 1.3, n, STATUS.good),
-          thresholdDataset('0.8', 0.8, n, STATUS.info),
-        ] },
-        options: chartOptions({ yMin: 0, yMax: 2.5, xTicks: 10 }),
-      });
-      return { load, acwr, colors: { load: SERIES.load, acute: SERIES.acute, chronic: SERIES.chronic, good: STATUS.good, critical: STATUS.critical, info: STATUS.info } };
+      y = ensure(doc, y, 80);
+      y = section(doc, y, title, `${sub} · daily load with 7-day acute and chronic workload, in arbitrary units (AU)`);
+      y = legend(doc, y, [{ label: 'Session load', color: imgs.colors.load, kind: 'box' }, { label: '7-day acute', color: imgs.colors.acute }, { label: 'Chronic', color: imgs.colors.chronic }]);
+      y = image(doc, y + 1, imgs.load, 58);
+      y = ensure(doc, y, 72);
+      y = section(doc, y, `${title} · acute:chronic ratio`, 'Sweet spot 0.8–1.3 · caution 1.3–1.5 · danger above 1.5');
+      y = legend(doc, y, [{ label: 'ACWR', color: imgs.colors.load }, { label: '0.8', color: imgs.colors.info, kind: 'dash' }, { label: '1.3', color: imgs.colors.good, kind: 'dash' }, { label: '1.5', color: imgs.colors.critical, kind: 'dash' }]);
+      y = image(doc, y + 1, imgs.acwr, 52);
     });
-    y = ensure(doc, y, 80);
-    y = section(doc, y, 'Training load', 'Daily load with 7-day acute and 28-day chronic workload, in arbitrary units (AU)');
-    y = legend(doc, y, [{ label: 'Session load', color: imgs.colors.load, kind: 'box' }, { label: '7-day acute', color: imgs.colors.acute }, { label: 'Chronic', color: imgs.colors.chronic }]);
-    y = image(doc, y + 1, imgs.load, 58);
-    y = ensure(doc, y, 72);
-    y = section(doc, y, 'Acute : chronic workload ratio', 'Sweet spot 0.8–1.3 · caution 1.3–1.5 · danger above 1.5');
-    y = legend(doc, y, [{ label: 'ACWR', color: imgs.colors.load }, { label: '0.8', color: imgs.colors.info, kind: 'dash' }, { label: '1.3', color: imgs.colors.good, kind: 'dash' }, { label: '1.5', color: imgs.colors.critical, kind: 'dash' }]);
-    y = image(doc, y + 1, imgs.acwr, 52);
   }
 
   // Recovery

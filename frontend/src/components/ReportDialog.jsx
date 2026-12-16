@@ -5,7 +5,7 @@ import { Avatar, Button, Checkbox, ConditionChip, Icon, Segmented, useToast } fr
 import { CONDITION } from '../utils/athleteStatus';
 
 const SECTIONS = [
-  { key: 'workload', label: 'Training load & ACWR', hint: 'Load history and ACWR trend charts' },
+  { key: 'workload', label: 'Workload & ACWR', hint: 'Training, skill and daily-total load, plus ACWR trend charts' },
   { key: 'recovery', label: 'Readiness & wellness', hint: 'Readiness trend, wellness ratings and averages' },
   { key: 'body', label: 'Body composition', hint: 'Latest analysis, progress chart and suggestions' },
   { key: 'log', label: 'Session log', hint: 'Every session in the period' },
@@ -40,7 +40,7 @@ export default function ReportDialog({ athlete, sessions: given, bodyComposition
       ]);
       // Let the button show its busy state before the (synchronous) PDF build.
       await new Promise(r => setTimeout(r, 30));
-      downloadAthleteReport(athlete, { sessions, bodyComposition, period, sections, condition: athlete.cond });
+      await downloadAthleteReport(athlete, { sessions, bodyComposition, period, sections, condition: athlete.cond });
       toast(`${athlete.name}'s report downloaded`);
       onClose();
     } catch (e) {
